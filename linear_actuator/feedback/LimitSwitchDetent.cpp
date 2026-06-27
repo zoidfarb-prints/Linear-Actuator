@@ -10,7 +10,8 @@
 static const unsigned long DETENT_DEBOUNCE_MS = 50;
 
 LimitSwitchDetent::LimitSwitchDetent()
-    : _motor(nullptr), _homed(false), _lastDetent(-1), _detentDebounceMs(0)
+    : _motor(nullptr), _homed(false), _backingOff(false),
+      _lastDetent(-1), _detentDebounceMs(0)
 {}
 
 bool LimitSwitchDetent::begin(MotorDriver* motor) {
@@ -37,15 +38,28 @@ bool LimitSwitchDetent::begin(MotorDriver* motor) {
 bool LimitSwitchDetent::updateHoming() {
     if (_homed) return true;
 
-    // Drive toward home switch
+    if (_backingOff) {
+        // Wait for backoff move to complete, then zero position
+        if (!_motor->isMoving()) {
+            _motor->setHome();
+            _homed = true;
+            _backingOff = false;
+            _lastDetent = 0;
+            DEBUG_PRINTLN(F("Homing complete (detent mode)."));
+            return true;
+        }
+        return false;
+    }
+
+    // Driving toward home — stop when endstop triggers
     if (readHomeSwitch()) {
         _motor->stop();
         delay(20);
-        _motor->setHome();
-        _homed = true;
-        _lastDetent = 0;
-        DEBUG_PRINTLN(F("Homing complete (detent mode)."));
-        return true;
+        // Back off so the switch is no longer held open
+        long backoffTarget = HOME_BACKOFF_STEPS * (-HOME_DIRECTION);
+        _motor->moveTo(backoffTarget);
+        _backingOff = true;
+        DEBUG_PRINTLN(F("Home endstop hit, backing off..."));
     }
 
     return false;

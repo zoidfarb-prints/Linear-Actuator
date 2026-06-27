@@ -6,7 +6,7 @@
 
 #pragma once
 #include "FeedbackSystem.h"
-#include "config.h"
+#include "../config.h"
 
 #ifdef FEEDBACK_LIMIT_DETENT
 
@@ -27,6 +27,7 @@ public:
 private:
     MotorDriver* _motor;
     bool _homed;
+    bool _backingOff;   // true while executing post-endstop backoff
     int _lastDetent;
     unsigned long _detentDebounceMs;
 

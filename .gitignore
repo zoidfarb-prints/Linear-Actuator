@@ -1,1 +1,22 @@
-requirements.txt
+# Arduino build output
+build/
+*.elf
+*.bin
+*.hex
+*.map
+
+# Arduino libraries — install via Library Manager (see requirements.txt)
+libraries/
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+
+# iCloud placeholders
+*.icloud
+
+# Arduino IDE temp files
+*.bak

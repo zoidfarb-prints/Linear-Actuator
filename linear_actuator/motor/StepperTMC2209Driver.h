@@ -5,7 +5,7 @@
 
 #pragma once
 #include "MotorDriver.h"
-#include "config.h"
+#include "../config.h"
 
 #ifdef MOTOR_STEPPER_TMC2209
 
@@ -17,6 +17,7 @@ public:
     StepperTMC2209Driver();
     bool begin() override;
     void startHoming() override;
+    void startHomingWithParams(float speedStepsPerSec, uint8_t stallThreshold);
     void moveTo(long targetSteps) override;
     void stop() override;
     void update() override;
@@ -27,6 +28,17 @@ public:
 
     // Sensorless homing: check StallGuard flag via UART
     bool isStalled();
+    uint32_t getDrvStatus(); // raw DRV_STATUS register (for diagnostics)
+
+    // Diagnostic: read GCONF, CHOPCONF, TCOOLTHRS from hardware and print to Serial.
+    // Use the 'gconf' serial command to call this and verify writes are landing.
+    void printDriverRegs();
+
+    // Training mode: drive forward/reverse with StallGuard active.
+    // Unlike moveTo(), these keep SpreadCycle + StallGuard enabled.
+    // Call stop() when isStalled() returns true.
+    void driveForwardWithStallGuard(float speedStepsPerSec);
+    void driveReverseWithStallGuard(float speedStepsPerSec);
 
 private:
     TMC2209Stepper _driver;

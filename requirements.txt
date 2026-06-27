@@ -1,0 +1,37 @@
+C++ Code
+Target arduino microcontroller
+Would like the option of targetting tmc2209 with auxiliary boards as well
+Project is for a linear actuator, that will control mechanical routing between several physical devices. All options should be configurable via a config file: focus on modularity and clean code.
+
+The intent is to develop a system capable of self-homing, then moving via a rack and pinion to a configurable number of 'stops'.
+
+Provide wiring diagrams if possible
+
+
+motor options
+1) stepper motor drive using  https://www.adafruit.com/product/6121
+2) continuous rotation servo motor - using https://www.adafruit.com/product/2348?srsltid=AfmBOopKtzp1nBoH5K-9Z00gCTiW7_zpBDTmluj1bIAu8HGZgt7f92nm
+3) dc gear motor also using https://www.adafruit.com/product/6121
+
+Feedback
+1) Open loop, mechanical endstops (use back emf/sensorless homing) - calculate rotation distance via parameters provided in config file.  Will likely only work with stepper motor drive.
+2) open loop, limit switches on both ends - using rotation distance to determine stop points.
+3) open loop, limit switches on both ends - using a limit switch that will travel with the rack and trigger on mechanical detents.  Assume a normally closed switch, that will open when it is triggered at each position
+
+Control
+1) a rotary switch that will select which position is desired. Also include a toggle switch to enable/disable the system. 
+https://www.microcenter.com/product/503961/adafruit-industries-mini-8-way-sp8t-rotary-selector-switch
+2) plan for a system using a series of smart outlets that will each signal when a device is in use, the most recent device powered on will 'win' - and trigger it's position to be selected via the rack and pinion.  Don't worry too much about implemtation here yet, i'll need to reasearch options for hardware and firmware.
+   HARDWARE NOTE: Shelly Plug US Gen4 (~$21 each, us.shelly.com) is the recommended smart outlet.
+   - Plug-in style, US format, 1800W/15A (covers most 120V shop tools)
+   - Fully local REST API — no cloud, no auth: GET http://<ip>/rpc/Switch.GetStatus?id=0
+     returns live wattage in the "apower" field. Poll each plug at ~500ms; first plug
+     exceeding ~30-50W threshold triggers its gate. Assign each plug a static IP.
+   - Note: 240V tools (large table saw, planer) cannot use plug-in smart outlets —
+     detect those by another method or assign them a fixed gate.
+3) plan for extensability to a smartphone app to be written later.  again don't worry about implementation details, just stub out the code
+
+Output
+In addition to the linear actuator, plan for a device to be enabled via a relay that will run when a tool is selected and the toggle switch is enabled, turn off if the toggle switch is disabled.  Add a configurable delay before disabling the external relay, and only turn on the relay when the device is at one of it's selected 'stops'
+s
+

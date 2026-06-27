@@ -5,7 +5,7 @@
 
 #pragma once
 #include "FeedbackSystem.h"
-#include "config.h"
+#include "../config.h"
 
 #ifdef FEEDBACK_LIMIT_DISTANCE
 
@@ -24,9 +24,6 @@ private:
     MotorDriver* _motor;
     bool _homed;
     bool _backingOff;
-
-    static const float _stopDistances[NUM_STOPS + 1];
-    static long mmToSteps(float mm);
 
     bool readHomeSwitch();
     bool readMaxSwitch();

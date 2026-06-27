@@ -6,7 +6,7 @@
 
 #pragma once
 #include "ControlInput.h"
-#include "config.h"
+#include "../config.h"
 
 #ifdef CONTROL_ROTARY
 

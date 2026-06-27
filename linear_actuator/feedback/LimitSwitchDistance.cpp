@@ -3,10 +3,9 @@
 // =============================================================================
 
 #include "LimitSwitchDistance.h"
+#include "../utils/MotionMath.h"
 
 #ifdef FEEDBACK_LIMIT_DISTANCE
-
-const float LimitSwitchDistance::_stopDistances[NUM_STOPS + 1] = STOP_DISTANCES_MM;
 
 LimitSwitchDistance::LimitSwitchDistance()
     : _motor(nullptr), _homed(false), _backingOff(false)
@@ -68,7 +67,7 @@ bool LimitSwitchDistance::updateMoving(int /*targetStop*/) {
 }
 
 long LimitSwitchDistance::stepsForStop(int stopIndex) {
-    return mmToSteps(_stopDistances[stopIndex]);
+    return ::mmToSteps(g_stopPositionsMM[stopIndex]);
 }
 
 bool LimitSwitchDistance::isHomeTriggered() {
@@ -92,10 +91,6 @@ bool LimitSwitchDistance::readMaxSwitch() {
     return digitalRead(PIN_ENDSTOP_MAX) == LOW;
 }
 
-long LimitSwitchDistance::mmToSteps(float mm) {
-    float stepsPerMM = (float)(STEPS_PER_REV * MICROSTEPS) /
-                       ((float)PINION_TEETH * RACK_PITCH_MM);
-    return (long)(mm * stepsPerMM);
-}
+// mmToSteps() now delegated to MotionMath.h
 
 #endif // FEEDBACK_LIMIT_DISTANCE

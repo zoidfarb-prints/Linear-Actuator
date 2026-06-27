@@ -1,51 +1,109 @@
 // =============================================================================
 // linear_actuator.ino — Main sketch
+// Target: Adafruit ESP32-S2 Feather + Adafruit TMC2209 Breakout (#6121)
 //
-// Configuration is entirely in config.h — select motor, feedback, and control
-// types there before compiling.
+// Configuration is entirely in config.h.
 //
 // Required libraries (install via Arduino Library Manager):
 //   - AccelStepper (by Mike McCauley)
-//   - Adafruit Motor Shield V2 Library (for MOTOR_STEPPER_SHIELD / MOTOR_DC_SHIELD)
-//   - TMCStepper (by teemuatlut, for MOTOR_STEPPER_TMC2209)
+//   - TMCStepper (by teemuatlut)
+//   - EEPROM (built-in with ESP32 Arduino core)
 //
 // State machine:
 //   STARTUP → HOMING → IDLE → MOVING → AT_STOP
 //                                  ↑___________|
 // =============================================================================
 
+#include <EEPROM.h>
 #include "config.h"
-#include "MotorDriver.h"
-#include "FeedbackSystem.h"
-#include "ControlInput.h"
-#include "RelayOutput.h"
+#include "utils/MotionMath.h"
+#include "motor/MotorDriver.h"
+#include "feedback/FeedbackSystem.h"
+#include "control/ControlInput.h"
+#include "output/RelayOutput.h"
+#include "training/CalibrationStore.h"
 
-// -- Motor driver --
-#ifdef MOTOR_STEPPER_SHIELD
-  #include "StepperShieldDriver.h"
-  StepperShieldDriver motor;
-#elif defined(MOTOR_STEPPER_TMC2209)
-  #include "StepperTMC2209Driver.h"
-  StepperTMC2209Driver motor;
-#elif defined(MOTOR_SERVO)
-  #include "ServoDriver.h"
-  ServoDriver motor;
-#elif defined(MOTOR_DC_SHIELD)
-  #include "DCMotorDriver.h"
-  DCMotorDriver motor;
+// =============================================================================
+// Runtime stop positions — single source of truth used by all feedback systems.
+// Populated at startup from EEPROM (if valid) or STOP_DISTANCES_MM in config.h.
+// =============================================================================
+float g_stopPositionsMM[NUM_STOPS + 1];
+
+// Runtime gate count (may differ from compile-time NUM_STOPS when using CONTROL_WIFI).
+// MUST remain <= NUM_STOPS; array bounds are determined at compile time.
+int g_numActiveStops = NUM_STOPS;
+
+// Last autotune recommendation — set when STATE_AUTOTUNING completes.
+int   g_lastTuneSGTHRS = -1;
+float g_lastTuneSpeed  = -1.0f;
+bool  g_autotuneDone   = false;
+
+// Compute stop positions analytically from known gear geometry.
+// Called when FEEDBACK_SENSORLESS is active and no EEPROM data is present.
+// Positions are relative to code home (position 0), which is set after homing
+// backoff: the motor stalls at the physical endstop, then reverses HOME_BACKOFF_STEPS.
+//
+// gate_1_mm = (endstop margin in mm) − (backoff in mm)
+//           = ENDSTOP_MARGIN_TEETH × RACK_PITCH_MM − HOME_BACKOFF_STEPS / stepsPerMM()
+// gate_N_mm = gate_1_mm + (N−1) × STOP_SPACING_TEETH × RACK_PITCH_MM
+//
+// Tune HOME_BACKOFF_STEPS if gates feel slightly off — each step ≈ 0.0097mm.
+void computeStopPositions() {
+    float backoffMM   = (float)HOME_BACKOFF_STEPS / stepsPerMM();
+    float gate1MM     = (float)ENDSTOP_MARGIN_TEETH * RACK_PITCH_MM - backoffMM;
+    float spacingMM   = (float)STOP_SPACING_TEETH   * RACK_PITCH_MM;
+
+    g_stopPositionsMM[0] = 0.0f; // home/parked (code origin, just past endstop)
+    for (int i = 1; i <= NUM_STOPS; i++) {
+        g_stopPositionsMM[i] = gate1MM + (float)(i - 1) * spacingMM;
+    }
+
+    DEBUG_PRINTLN(F("Computed stop positions from gear geometry:"));
+    DEBUG_PRINT(F("  Backoff      = ")); Serial.print(backoffMM, 3); DEBUG_PRINTLN(F(" mm"));
+    DEBUG_PRINT(F("  Gate 1       = ")); Serial.print(gate1MM,   2); DEBUG_PRINTLN(F(" mm from home"));
+    DEBUG_PRINT(F("  Gate spacing = ")); Serial.print(spacingMM, 2); DEBUG_PRINTLN(F(" mm"));
+    DEBUG_PRINT(F("  Gate 7       = ")); Serial.print(g_stopPositionsMM[NUM_STOPS], 2); DEBUG_PRINTLN(F(" mm"));
+}
+
+void loadCalibration() {
+    CalibrationData cal;
+    if (CalibrationStore::load(cal)) {
+        // EEPROM training data always takes priority
+        for (int i = 0; i <= NUM_STOPS; i++) {
+            g_stopPositionsMM[i] = (i <= (int)cal.numStops) ? cal.stopMM[i]
+                                                             : cal.stopMM[cal.numStops];
+        }
+        DEBUG_PRINTLN(F("Loaded calibration from EEPROM."));
+        CalibrationStore::print(cal);
+    } else {
+#ifdef FEEDBACK_SENSORLESS
+        // Sensorless mode with known geometry: derive positions mathematically.
+        // No training run needed — positions follow directly from gear math.
+        computeStopPositions();
 #else
-  #error "No motor type defined in config.h"
+        // Limit-switch modes: fall back to STOP_DISTANCES_MM from config.h
+        const float defaults[] = STOP_DISTANCES_MM;
+        for (int i = 0; i <= NUM_STOPS; i++) {
+            g_stopPositionsMM[i] = defaults[i];
+        }
+        DEBUG_PRINTLN(F("No EEPROM calibration — using config.h defaults."));
 #endif
+    }
+}
+
+// -- Motor driver (TMC2209) --
+#include "motor/StepperTMC2209Driver.h"
+StepperTMC2209Driver motor;
 
 // -- Feedback system --
 #ifdef FEEDBACK_SENSORLESS
-  #include "SensorlessHoming.h"
+  #include "feedback/SensorlessHoming.h"
   SensorlessHoming feedback;
 #elif defined(FEEDBACK_LIMIT_DISTANCE)
-  #include "LimitSwitchDistance.h"
+  #include "feedback/LimitSwitchDistance.h"
   LimitSwitchDistance feedback;
 #elif defined(FEEDBACK_LIMIT_DETENT)
-  #include "LimitSwitchDetent.h"
+  #include "feedback/LimitSwitchDetent.h"
   LimitSwitchDetent feedback;
 #else
   #error "No feedback type defined in config.h"
@@ -53,20 +111,51 @@
 
 // -- Control input --
 #ifdef CONTROL_ROTARY
-  #include "RotaryControl.h"
+  #include "control/RotaryControl.h"
   RotaryControl control;
 #elif defined(CONTROL_SMART_OUTLET)
-  #include "SmartOutletControl.h"
+  #include "control/SmartOutletControl.h"
   SmartOutletControl control;
 #elif defined(CONTROL_APP)
-  #include "AppControl.h"
+  #include "control/AppControl.h"
   AppControl control;
+#elif defined(CONTROL_SERIAL_DEBUG)
+  #include "control/SerialDebugControl.h"
+  SerialDebugControl control;
+#elif defined(CONTROL_WIFI)
+  #include "control/WiFiControl.h"
+  WiFiControl control;
 #else
   #error "No control type defined in config.h"
 #endif
 
 // -- Relay output --
 RelayOutput relay;
+
+// -- Training mode --
+#include "training/TrainingMode.h"
+TrainingMode* trainer = nullptr;
+
+// -- StallGuard auto-tuner --
+#ifdef MOTOR_STEPPER_TMC2209
+  #include "training/AutoTuner.h"
+  AutoTuner* autotuner = nullptr;
+#endif
+
+// =============================================================================
+// E-stop
+// Volatile flag set by ISR; checked at the top of every loop() iteration.
+// ISR also directly de-energizes the TMC2209 EN pin for an immediate hardware
+// fast-path (no software latency). IRAM_ATTR places ISR in IRAM on ESP32 for
+// reliable execution regardless of flash cache state.
+// =============================================================================
+volatile bool g_eStopTriggered = false;
+
+void IRAM_ATTR eStopISR() {
+    // Fast-path: cut motor enable immediately.
+    // State machine transition uses debounced polling in loop() to avoid false triggers.
+    digitalWrite(PIN_TMC_EN, HIGH);
+}
 
 // =============================================================================
 // State machine
@@ -78,6 +167,8 @@ enum State {
     STATE_MOVING,
     STATE_AT_STOP,
     STATE_DISABLED,
+    STATE_TRAINING,
+    STATE_AUTOTUNING,
     STATE_ERROR
 };
 
@@ -85,17 +176,33 @@ State currentState = STATE_STARTUP;
 int   currentStop  = -1;
 int   targetStop   = 0;
 
+// Forward declarations
+void issueMove(int stop);
+void startHoming();
+
 // =============================================================================
 // setup()
 // =============================================================================
 void setup() {
     Serial.begin(SERIAL_BAUD);
+    // ESP32-S2 native USB: wait until serial monitor connects, up to 5s.
+    // Open Serial Monitor before or immediately after flashing to catch boot logs.
+    unsigned long t0 = millis();
+    while (!Serial && (millis() - t0) < 5000) { delay(10); }
+    delay(100); // brief settle after connection
     DEBUG_PRINTLN(F("=== Linear Actuator ==="));
+    DEBUG_PRINTLN(F("Target: ESP32-S2 Feather + TMC2209"));
+
+    // ESP32-S2 ADC: 12-bit (0-4095), 3.3V reference
+    analogReadResolution(12);
+
+    // Load calibration before feedback system initialises
+    CalibrationStore::begin(); // Required on ESP32: allocates EEPROM flash region
+    loadCalibration();
 
     pinMode(PIN_LED, OUTPUT);
     digitalWrite(PIN_LED, LOW);
 
-    // Initialize subsystems
     bool ok = true;
     ok &= motor.begin();
     ok &= feedback.begin(&motor);
@@ -108,28 +215,210 @@ void setup() {
         return;
     }
 
-    DEBUG_PRINTLN(F("Init OK. Starting homing sequence..."));
-    currentState = STATE_HOMING;
-    motor.startHoming();
+    // E-stop: hardware interrupt disabled — use 'stop' serial command instead.
+    // Re-enable by uncommenting the two lines below once switch wiring is verified.
+    // pinMode(PIN_ESTOP, INPUT_PULLUP);
+    // attachInterrupt(digitalPinToInterrupt(PIN_ESTOP), eStopISR, RISING);
+
+    DEBUG_PRINTLN(F("Init OK. Type 'enable' to home and start."));
+    currentState = STATE_IDLE;
 }
 
 // =============================================================================
 // loop()
 // =============================================================================
 void loop() {
+    // Run background processing for control input (HTTP server, etc.)
+    control.update();
+
     motor.update();
+
+    // -- Hardware e-stop: highest priority ------------------------------------
+    if (g_eStopTriggered) {
+        motor.stop();
+        relay.forceOff();
+        motor.enable(false);
+        if (currentState != STATE_ERROR) {
+            currentState = STATE_ERROR;
+            DEBUG_PRINTLN(F(""));
+            DEBUG_PRINTLN(F("!!! E-STOP ACTIVE — motor disabled, relay off."));
+            DEBUG_PRINTLN(F("!!! Type 'home' to clear and re-home."));
+            DEBUG_PRINTLN(F(""));
+        }
+    }
+
+    // -- Serial debug controls ------------------------------------------------
+#ifdef CONTROL_SERIAL_DEBUG
+    control.readRequestedStop(); // process serial input before checking flags
+
+    if (control.consumeEStop()) {
+        if (!g_eStopTriggered) {
+            DEBUG_PRINTLN(F(""));
+            DEBUG_PRINTLN(F("!!! E-STOP command received."));
+            DEBUG_PRINTLN(F("!!! Type 'home' to clear and re-home."));
+            DEBUG_PRINTLN(F(""));
+        }
+        g_eStopTriggered = true;
+    }
+
+    if (control.consumeHomeRequest() && currentState != STATE_HOMING) {
+        if (digitalRead(PIN_ESTOP) == LOW) {
+            DEBUG_PRINTLN(F("[ESTOP] Cleared. Re-homing..."));
+            g_eStopTriggered = false;
+            motor.enable(true);
+            currentState = STATE_HOMING;
+            startHoming();
+        } else {
+            DEBUG_PRINTLN(F("[ESTOP] Hardware button still active — release it first."));
+        }
+    }
+
+    if (control.consumeTrainRequest() &&
+        currentState != STATE_TRAINING &&
+        currentState != STATE_HOMING) {
+        if (trainer) { delete trainer; trainer = nullptr; }
+        trainer = new TrainingMode(&motor);
+        trainer->begin();
+        relay.forceOff();
+        currentState = STATE_TRAINING;
+    }
+
+    if (control.consumeGconfRequest()) {
+        motor.printDriverRegs();
+    }
+
+    {
+        float jogMM = 0.0f;
+        if (control.consumeJogRequest(jogMM)) {
+            // Jog is a raw calibration move — clears e-stop and error state so the
+            // state machine doesn't immediately call motor.stop() on the next tick.
+            g_eStopTriggered = false;
+            currentState = STATE_IDLE;
+            long delta = (long)(jogMM * stepsPerMM() * -HOME_DIRECTION);
+            long target = motor.getPosition() + delta;
+            motor.enable(true);
+            motor.moveTo(target);
+            Serial.print(F("[JOG] delta=")); Serial.print(delta);
+            Serial.print(F(" steps  target=")); Serial.println(target);
+        }
+    }
+
+    if (control.consumeClearCalRequest()) {
+        CalibrationStore::erase();
+        loadCalibration();
+        DEBUG_PRINTLN(F("Calibration cleared. config.h defaults loaded."));
+    }
+
+#ifdef MOTOR_STEPPER_TMC2209
+    if (control.consumeAutotuneRequest() &&
+        currentState != STATE_AUTOTUNING &&
+        currentState != STATE_HOMING) {
+        if (autotuner) { delete autotuner; autotuner = nullptr; }
+        autotuner = new AutoTuner(&motor);
+        float speed = control.homeSpeed();
+        float tuneSpeed = (speed < 0) ? HOMING_SPEED_STEPS_PER_SEC : speed;
+        g_autotuneDone = false;
+        autotuner->begin(tuneSpeed);
+        relay.forceOff();
+        motor.enable(true);
+        currentState = STATE_AUTOTUNING;
+    }
+#endif
+#endif // CONTROL_SERIAL_DEBUG
+
+    // -- WiFi control commands ------------------------------------------------
+#ifdef CONTROL_WIFI
+    if (control.consumeEStop()) {
+        if (!g_eStopTriggered) {
+            DEBUG_PRINTLN(F("!!! E-STOP (web command)."));
+        }
+        g_eStopTriggered = true;
+    }
+
+    if (control.consumeHomeRequest() && currentState != STATE_HOMING) {
+        if (digitalRead(PIN_ESTOP) == LOW) {
+            g_eStopTriggered = false;
+            motor.enable(true);
+            currentState = STATE_HOMING;
+            startHoming();
+        }
+    }
+
+    // Gate count change from setup UI
+    {
+        int ng = control.pendingGateCount();
+        if (ng > 0 && ng <= NUM_STOPS) {
+            g_numActiveStops = ng;
+            control.clearPendingGateCount();
+            DEBUG_PRINT(F("[WiFi] Active gates set to ")); DEBUG_PRINTLN(g_numActiveStops);
+        }
+    }
+
+#ifdef MOTOR_STEPPER_TMC2209
+    if (control.consumeAutotuneRequest() &&
+        currentState != STATE_AUTOTUNING &&
+        currentState != STATE_HOMING) {
+        if (autotuner) { delete autotuner; autotuner = nullptr; }
+        autotuner = new AutoTuner(&motor);
+        float tuneSpeed = HOMING_SPEED_STEPS_PER_SEC;
+        g_autotuneDone = false;
+        autotuner->begin(tuneSpeed);
+        relay.forceOff();
+        motor.enable(true);
+        currentState = STATE_AUTOTUNING;
+    }
+#endif
+
+    if (control.consumeSaveRequest()) {
+        control.performSave(g_numActiveStops, g_lastTuneSGTHRS, g_lastTuneSpeed);
+        // Recompute positions in case gate count changed
+        computeStopPositions();
+    }
+
+    if (control.consumeReconfigureRequest()) {
+        control.clearConfiguration();
+        g_lastTuneSGTHRS = -1;
+        g_lastTuneSpeed  = -1.0f;
+        g_autotuneDone   = false;
+    }
+
+    // Push current status to web UI (cheap struct copy, safe every loop)
+    {
+        const char* stateStr = "UNKNOWN";
+        switch (currentState) {
+            case STATE_STARTUP:    stateStr = "STARTUP";    break;
+            case STATE_HOMING:     stateStr = "HOMING";     break;
+            case STATE_IDLE:       stateStr = "IDLE";       break;
+            case STATE_MOVING:     stateStr = "MOVING";     break;
+            case STATE_AT_STOP:    stateStr = "AT_STOP";    break;
+            case STATE_DISABLED:   stateStr = "DISABLED";   break;
+            case STATE_TRAINING:   stateStr = "TRAINING";   break;
+            case STATE_AUTOTUNING: stateStr = "AUTOTUNING"; break;
+            case STATE_ERROR:      stateStr = "ERROR";      break;
+        }
+        control.pushStatus(
+            stateStr,
+            g_numActiveStops,
+            currentStop,
+            relay.isOn(),
+            control.isEnabled(),
+            g_eStopTriggered,
+            currentState == STATE_AUTOTUNING,
+            g_autotuneDone,
+            g_lastTuneSGTHRS,
+            g_lastTuneSpeed
+        );
+    }
+#endif // CONTROL_WIFI
 
     switch (currentState) {
 
-        // ------------------------------------------------------------------
         case STATE_STARTUP:
-            // Should not reach here; handled in setup()
             break;
 
         // ------------------------------------------------------------------
         case STATE_HOMING:
-            digitalWrite(PIN_LED, (millis() / 250) % 2); // blink during homing
-
+            digitalWrite(PIN_LED, (millis() / 250) % 2);
             if (feedback.updateHoming()) {
                 currentStop = 0;
                 DEBUG_PRINTLN(F("Homed. Entering IDLE."));
@@ -145,11 +434,18 @@ void loop() {
 
             if (!enabled) {
                 relay.update(false, false);
-                // Optionally drive to home when disabled
-                if (currentStop != 0) {
+                if (currentStop != 0 && currentStop != -1) {
                     targetStop = 0;
                     issueMove(0);
                 }
+                break;
+            }
+
+            // First enable after boot — home before accepting position commands
+            if (currentStop == -1) {
+                DEBUG_PRINTLN(F("Enabled. Starting homing sequence..."));
+                currentState = STATE_HOMING;
+                startHoming();
                 break;
             }
 
@@ -164,7 +460,15 @@ void loop() {
 
         // ------------------------------------------------------------------
         case STATE_MOVING:
-            relay.forceOff(); // relay stays off while moving
+            relay.forceOff();
+
+            if (!control.isEnabled()) {
+                motor.stop();
+                currentStop = -1;
+                currentState = STATE_IDLE;
+                DEBUG_PRINTLN(F("Disabled mid-move — stopped."));
+                break;
+            }
 
             if (feedback.updateMoving(targetStop)) {
                 currentStop = targetStop;
@@ -173,7 +477,6 @@ void loop() {
                 currentState = (currentStop == 0) ? STATE_IDLE : STATE_AT_STOP;
             }
 
-            // Safety: re-check endstops during motion
             if (feedback.isMaxTriggered()) {
                 motor.stop();
                 DEBUG_PRINTLN(F("MAX endstop hit — emergency stop."));
@@ -203,6 +506,53 @@ void loop() {
         }
 
         // ------------------------------------------------------------------
+        case STATE_TRAINING:
+            relay.forceOff();
+            if (trainer) {
+                trainer->update();
+                if (trainer->isDone()) {
+                    if (!trainer->hasError()) {
+                        const CalibrationData& cal = trainer->getResults();
+                        for (int i = 0; i <= (int)cal.numStops; i++) {
+                            g_stopPositionsMM[i] = cal.stopMM[i];
+                        }
+                        DEBUG_PRINTLN(F("Training complete — positions updated."));
+                    }
+                    delete trainer;
+                    trainer = nullptr;
+                    currentStop = 0;
+                    currentState = STATE_IDLE;
+                }
+            }
+            break;
+
+        // ------------------------------------------------------------------
+        case STATE_AUTOTUNING:
+            relay.forceOff();
+#ifdef MOTOR_STEPPER_TMC2209
+            if (autotuner) {
+                autotuner->update();
+                if (autotuner->isDone() || autotuner->hasError()) {
+                    if (autotuner->isDone()) {
+                        g_lastTuneSGTHRS = autotuner->recommendedSGTHRS();
+                        g_lastTuneSpeed  = autotuner->testedSpeed();
+                        g_autotuneDone   = true;
+                        DEBUG_PRINT(F("[AUTOTUNE] Recommended SGTHRS="));
+                        DEBUG_PRINT(g_lastTuneSGTHRS);
+                        DEBUG_PRINT(F("  speed="));
+                        Serial.println(g_lastTuneSpeed, 0);
+                    }
+                    delete autotuner;
+                    autotuner = nullptr;
+                    currentStop = -1; // motor moved — require re-home
+                    currentState = STATE_IDLE;
+                    DEBUG_PRINTLN(F("[AUTOTUNE] Done. Home to apply new settings."));
+                }
+            }
+#endif
+            break;
+
+        // ------------------------------------------------------------------
         case STATE_DISABLED:
             relay.forceOff();
             break;
@@ -212,9 +562,19 @@ void loop() {
             relay.forceOff();
             motor.stop();
             motor.enable(false);
-            // Blink rapidly
-            digitalWrite(PIN_LED, (millis() / 100) % 2);
-            // TODO: add a reset mechanism (e.g., toggle switch off then on re-homes)
+            digitalWrite(PIN_LED, (millis() / 100) % 2); // rapid blink
+
+            // Physical recovery: e-stop released + toggle switch cycled
+#ifndef CONTROL_SERIAL_DEBUG
+            if (digitalRead(PIN_ESTOP) == LOW &&
+                !g_eStopTriggered &&
+                control.isEnabled()) {
+                motor.enable(true);
+                currentState = STATE_HOMING;
+                startHoming();
+                DEBUG_PRINTLN(F("E-stop cleared. Re-homing..."));
+            }
+#endif
             break;
     }
 
@@ -225,27 +585,30 @@ void loop() {
 }
 
 // =============================================================================
-// issueMove() — compute target and command motor
+// startHoming() — apply live-tuned or saved parameters if available
+// control.stallThreshold() / control.homeSpeed() return -1 to use config.h
+// defaults; both SerialDebugControl and WiFiControl implement these.
+// =============================================================================
+void startHoming() {
+#ifdef MOTOR_STEPPER_TMC2209
+    int   sg    = control.stallThreshold();
+    float speed = control.homeSpeed();
+    float appliedSpeed = (speed  < 0) ? HOMING_SPEED_STEPS_PER_SEC : speed;
+    int   appliedSG    = (sg     < 0) ? TMC2209_STALL_THRESHOLD     : sg;
+    DEBUG_PRINT(F("[HOME] speed=")); Serial.print(appliedSpeed, 0);
+    DEBUG_PRINT(F(" steps/sec  SGTHRS=")); Serial.println(appliedSG);
+    motor.startHomingWithParams(appliedSpeed, (uint8_t)appliedSG);
+#else
+    motor.startHoming();
+#endif
+}
+
+// =============================================================================
+// issueMove() — command motor to a stop position
 // =============================================================================
 void issueMove(int stop) {
     DEBUG_PRINT(F("Moving to stop "));
     DEBUG_PRINTLN(stop);
-
-    long steps = feedback.stepsForStop(stop);
-
-    // For servo/DC in detent mode, motor just needs a direction signal —
-    // the feedback system stops it. Determine direction vs current position.
-#if defined(MOTOR_SERVO) || defined(MOTOR_DC_SHIELD)
-    if (stop > currentStop) {
-        motor.moveTo(1);  // forward signal; feedback stops at detent
-    } else if (stop < currentStop) {
-        motor.moveTo(-1); // reverse signal
-    } else {
-        return; // already there
-    }
-#else
-    motor.moveTo(steps);
-#endif
-
+    motor.moveTo(feedback.stepsForStop(stop));
     currentState = STATE_MOVING;
 }

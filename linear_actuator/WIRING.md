@@ -1,18 +1,22 @@
 # Wiring Reference — Linear Actuator
 
-All diagrams assume 5V Arduino logic. NC = Normally Closed (opens when triggered).
-Adjust pin numbers in `config.h` to match your build.
+**Target hardware:**
+- Adafruit ESP32-S2 Feather ([#5000](https://www.adafruit.com/product/5000))
+- Adafruit TMC2209 Stepper Driver Breakout ([#6121](https://www.adafruit.com/product/6121))
+
+**All GPIO is 3.3V logic.** Do not connect 5V signals directly to Feather pins.
 
 ---
 
-## 1. Rotary Switch — Resistor Ladder (shared by all configurations)
+## 1. Rotary Switch — Resistor Ladder (CONTROL_ROTARY)
 
-The SP8T rotary switch common goes to GND. Each position connects A0 to GND
-through a different resistor. A 10kΩ pull-up from A0 to 5V completes the divider.
+SP8T rotary switch, common to GND. Each position routes A0 to GND through a
+different resistor. A 10kΩ pull-up from A0 to the Feather **3V3** pin completes
+the divider.
 
 ```
-5V ──────────── 10kΩ ──────────── A0
-                                   │
+3V3 ──── 10kΩ ──── A0
+                    │
 Rotary switch positions (common to GND):
   Pos 0 (Home)  ── 0Ω wire ──────┤
   Pos 1         ── 1kΩ ──────────┤
@@ -22,215 +26,226 @@ Rotary switch positions (common to GND):
   Pos 5         ── 5kΩ ──────────┤
   Pos 6         ── 6kΩ ──────────┤
   Pos 7         ── 7kΩ ──────────┘
-                          │
-                         GND
+                            │
+                           GND
 ```
 
-**Expected ADC readings (0–1023):**
+**Expected ADC readings (12-bit, 0–4095, 3.3V reference):**
 
 | Position | Resistance | Voltage | ADC (~) |
 |----------|-----------|---------|---------|
 | 0 (Home) | 0Ω        | 0.00V   | 0       |
-| 1        | 1kΩ       | 0.45V   | 92      |
-| 2        | 2kΩ       | 0.83V   | 170     |
-| 3        | 3kΩ       | 1.15V   | 236     |
-| 4        | 4kΩ       | 1.43V   | 293     |
-| 5        | 5kΩ       | 1.67V   | 341     |
-| 6        | 6kΩ       | 1.88V   | 384     |
-| 7        | 7kΩ       | 2.06V   | 422     |
+| 1        | 1kΩ       | 0.30V   | 372     |
+| 2        | 2kΩ       | 0.55V   | 683     |
+| 3        | 3kΩ       | 0.76V   | 946     |
+| 4        | 4kΩ       | 0.94V   | 1170    |
+| 5        | 5kΩ       | 1.10V   | 1365    |
+| 6        | 6kΩ       | 1.24V   | 1537    |
+| 7        | 7kΩ       | 1.36V   | 1688    |
 
-> **Calibration tip:** Open the Serial Monitor, print `analogRead(A0)` each loop,
-> rotate the switch through all positions, and update `ROTARY_THRESHOLDS[]` in
+> **Calibrate before use.** The ESP32-S2 ADC is non-linear near 0V and 3.3V.
+> Switch CONTROL_SERIAL_DEBUG temporarily, rotate through each position,
+> print `analogRead(A0)` each loop, and update `ROTARY_THRESHOLDS[]` in
 > `RotaryControl.cpp` to midpoints between your observed values.
 
 ---
 
-## 2. Toggle Switch
+## 2. E-Stop Button
+
+NC momentary pushbutton. Fails safe on open circuit or broken wire.
 
 ```
-Arduino Pin 2 ──── [Toggle SW] ──── GND
-Arduino Pin 2 ──── 10kΩ ──────── 5V   (or use INPUT_PULLUP, omit resistor)
+Feather A3 ──── [NC E-Stop button] ──── GND
+Feather A3 ──── INPUT_PULLUP (no external resistor needed)
 ```
+
+| Button state       | Pin voltage | Interrupt |
+|--------------------|-------------|-----------|
+| Not pressed        | LOW (NC closed → pulled to GND) | — |
+| Pressed or wire cut| HIGH (contacts open → pulled up) | RISING fires → STATE_ERROR |
+
+Any Feather GPIO pin can be used — not restricted to a specific interrupt pin
+as it was on AVR (all ESP32-S2 GPIOs support interrupts).
+
+**Recovery sequence:**
+1. Release the e-stop button (contacts close, pin returns LOW)
+2. With physical rotary control: cycle the toggle switch OFF → ON
+3. With serial debug: type `home`
+4. Actuator re-homes before accepting position commands
+
+---
+
+### Future upgrade — cut-power e-stop
+
+Wire the NC button in series with the motor PSU positive rail:
+
+```
+Motor PSU +12V ──── [NC E-Stop button] ──── TMC2209 VM
+                              │
+                         sense wire
+                              │
+Feather A3 ──── 10kΩ ──── Motor PSU IN  (12V divided to ~3.0V — safe for 3.3V logic)
+                              │
+               47kΩ ──── GND
+```
+
+Resistor divider: 10kΩ + 47kΩ scales 12V → ~9.9V × (47/57) ≈ wait, recalculate:
+10kΩ / (10kΩ + 47kΩ) × 12V ≈ 2.1V. Adjust divider values as needed to stay
+below 3.3V. Add a 1N4007 flyback diode across the motor supply output.
+
+---
+
+## 3. Toggle Switch (CONTROL_ROTARY)
+
+```
+Feather D12 ──── [Toggle SW] ──── GND
+Feather D12 ──── INPUT_PULLUP
+```
+
 Switch closed = LOW = system enabled.
 
 ---
 
-## 3. Motor Wiring
+## 4. Motor — TMC2209 Wiring
 
-### 3a. Adafruit Motor Shield V2 (Stepper — Port 1 = M1+M2)
-
-```
-Arduino Mega/Nano
-  SDA ──── Motor Shield SDA
-  SCL ──── Motor Shield SCL
-  5V  ──── Motor Shield 5V
-  GND ──── Motor Shield GND
-
-Motor Shield:
-  M1+ ──── Stepper coil A+
-  M1- ──── Stepper coil A-
-  M2+ ──── Stepper coil B+
-  M2- ──── Stepper coil B-
-
-Separate power jack on shield: connect 12V DC supply (separate from Arduino 5V).
-```
-
-I2C address: default 0x60. Stack multiple shields with address solder jumpers.
-
-### 3b. TMC2209 (Standalone Stepper Driver)
+### Adafruit TMC2209 Breakout (#6121)
 
 ```
-Arduino Mega                  TMC2209 Board
-  D3  (STEP) ────────────── STEP
-  D4  (DIR)  ────────────── DIR
-  D5  (EN)   ────────────── EN     (active LOW; also pull-down 10kΩ to GND)
-  TX1 (pin18)─── 1kΩ ──┬── PDN_UART
-  RX1 (pin19)────────────┘         (single wire half-duplex UART)
-  GND        ────────────── GND
-  (no 5V from Arduino — use separate motor supply)
+Feather                      TMC2209 Board (#6121)
+  D5  (STEP) ─────────────── STEP
+  D6  (DIR)  ─────────────── DIR
+  D9  (EN)   ─────────────── EN      (active LOW; add 10kΩ pull-down to GND)
+  TX  (Serial1) ── 1kΩ ──┬── UART   (single-wire half-duplex)
+  RX  (Serial1) ──────────┘
+  3V3            ─────────── VDD     (3.3V logic — board supports 3.3–5V)
+  GND            ─────────── GND
 
-Motor power supply (e.g., 12–24V):
-  V+ ──── VM pin on TMC2209
-  GND ─── GND (common with Arduino GND)
+Motor power supply (12–24V DC, ≥2A):
+  V+ ──── + terminal block on TMC2209 board
+  V- ──── - terminal block (common GND with Feather)
 
 Stepper motor:
-  Coil A+ ── A1 pin
-  Coil A- ── A2 pin
-  Coil B+ ── B1 pin
-  Coil B- ── B2 pin
+  Coil A+ ── A1 terminal
+  Coil A- ── A2 terminal
+  Coil B+ ── B1 terminal
+  Coil B- ── B2 terminalTh
 ```
 
-**Arduino Nano — SoftwareSerial alternative:**
-In `StepperTMC2209Driver.cpp`, uncomment the SoftwareSerial lines:
-```cpp
-#include <SoftwareSerial.h>
-SoftwareSerial tmc_serial(10, 11); // RX=D10, TX=D11
-// Then replace Serial1 with tmc_serial in the constructor
-```
-Wire D11 through 1kΩ to PDN_UART; connect D10 to same net.
+**UART wiring detail:**
+The Adafruit TMC2209 board exposes a single `UART` pin for half-duplex
+communication. Wire the Feather's TX through a 1kΩ series resistor to this
+pin, then connect RX to the same node (after the resistor). This allows the
+ESP32-S2's `Serial1` hardware UART to both write config registers and read
+back StallGuard status.
 
-### 3c. Continuous Rotation Servo
-
-```
-Arduino
-  D9 (PWM) ──── Servo signal (yellow/white wire)
-  5V       ──── Servo power  (red wire)   [use separate 5V if servo draws >500mA]
-  GND      ──── Servo GND    (black/brown wire)
-```
-
-### 3d. DC Motor via Motor Shield
-
-```
-Motor Shield:
-  M1 terminal ──── DC motor + and - leads
-  Power jack   ──── 12V supply
-
-Arduino → Motor Shield: same I2C wiring as 3a.
-```
+**Current setting:**
+The board has an onboard current-limiting potentiometer. The pot sets a
+hardware ceiling; the `TMC2209_CURRENT_MA` config value sets the UART software
+target. Effective current = lower of the two. Set the pot first (measure with
+multimeter if needed), then tune `TMC2209_CURRENT_MA`.
 
 ---
 
-## 4. Feedback Wiring
+## 5. Feedback Wiring
 
-### 4a. Sensorless Homing (TMC2209 only)
-No additional wiring beyond the TMC2209 setup in 3b. StallGuard is read via UART.
+### 5a. Sensorless (FEEDBACK_SENSORLESS) — recommended
 
-### 4b. Limit Switches — Distance Mode (2 endstops)
+No additional hardware — StallGuard is read via the UART connection above.
+The TMC2209 detects motor stall at both physical endstops without any switches.
+
+### 5b. Limit Switches — Distance Mode (FEEDBACK_LIMIT_DISTANCE)
+
+Two NC endstops; step count determines stop positions.
 
 ```
-Arduino D6 ──── [Home Endstop NC] ──── GND
-Arduino D6 ──── 10kΩ ────────────── 5V   (or INPUT_PULLUP)
-
-Arduino D7 ──── [Max Endstop NC] ──── GND
-Arduino D7 ──── 10kΩ ────────────── 5V
+Feather D10 ──── [Home Endstop NC] ──── GND  (+ INPUT_PULLUP)
+Feather D11 ──── [Max Endstop NC]  ──── GND  (+ INPUT_PULLUP)
 ```
+
 NC switch: pin normally HIGH; switch triggers → pin goes LOW.
-Mount home switch at the home position (leftmost/start of travel).
-Mount max switch at far end of travel as a hard safety stop.
+Mount home switch at the start of travel (home position).
+Mount max switch at far end as a hard safety limit.
 
-### 4c. Limit Switches — Detent Mode
+### 5c. Limit Switches — Detent Mode (FEEDBACK_LIMIT_DETENT)
 
-Same 2 endstops as above PLUS one NC switch per stop position, traveling with
-the rack and triggering against mechanical detents:
+Same two endstops as 5b, plus one NC switch per stop position on a resistor
+ladder (single analog pin A1):
 
-**Option A — Individual pins (Arduino Mega, pins 22–28):**
 ```
-Arduino D22 ──── [Stop 1 NC switch] ──── GND
-Arduino D23 ──── [Stop 2 NC switch] ──── GND
-  ...
-Arduino D28 ──── [Stop 7 NC switch] ──── GND
-Each pin: 10kΩ pull-up to 5V (or use INPUT_PULLUP in code)
-```
-
-**Option B — Resistor ladder (Arduino Nano, single analog pin A1):**
-```
-5V ──── 10kΩ ──── A1
-                   │
+3V3 ──── 10kΩ ──── A1
+                    │
   Stop 1 NC ── 1.0kΩ ──┤
   Stop 2 NC ── 2.2kΩ ──┤
   Stop 3 NC ── 3.3kΩ ──┤
   Stop 4 NC ── 4.7kΩ ──┤
   Stop 5 NC ── 6.8kΩ ──┤
   Stop 6 NC ── 8.2kΩ ──┤
-  Stop 7 NC ── 10kΩ ───┘
+  Stop 7 NC ── 10kΩ  ──┘
                     │
-                   GND (common for all switch returns)
+                   GND (common return for all detent switches)
 ```
-Only one switch triggers at a time, so the ADC reads the unique voltage of whichever
-detent is active. Edit `readDetentPosition()` in `LimitSwitchDetent.cpp` to use
-Option B and calibrate thresholds for your actual resistor values.
+
+Only one switch triggers at a time; ADC reads the unique voltage of whichever
+detent is engaged. Calibrate thresholds for your resistor values (same process
+as the rotary switch above). Use the 3V3 pin for pull-up — not 5V.
 
 ---
 
-## 5. Relay Output
+## 6. Relay Output
 
 ```
-Arduino D10 ──── Relay module IN
-5V          ──── Relay module VCC
-GND         ──── Relay module GND
+Feather A4 ──── Relay module IN
+Feather 3V3 ─── Relay module VCC   (only if relay module accepts 3.3V)
+  OR
+External 5V ─── Relay module VCC   (if relay module requires 5V coil)
+GND         ─── Relay module GND
 
-Relay COM  ──── One leg of tool/device power
-Relay NO   ──── Other power supply terminal
-           (NC terminal unused — connect NO for "energize = device ON")
+Relay COM  ──── One leg of dust collector power
+Relay NO   ──── Power supply terminal
+           (NO = Normally Open: relay energized → collector runs)
 ```
-For a solid-state relay (SSR): same control wiring; SSR handles AC or high-current DC.
+
+> **3.3V relay modules:** Many modern relay modules with optoisolators trigger
+> reliably at 3.3V input. Verify your specific module's datasheet. If the relay
+> uses a 5V coil but a 3.3V-compatible input, you can power VCC from USB/VBUS
+> (5V on the Feather header) while keeping the control signal at 3.3V.
+
+For a solid-state relay (SSR): most SSRs trigger at 3–32V input, so 3.3V
+from the Feather will work directly.
 
 ---
 
-## 6. Arduino Nano Pin Budget (worst-case count)
+## 7. ESP32-S2 Feather Pin Budget
 
-| Signal                     | Pin      | Notes                          |
-|----------------------------|----------|--------------------------------|
-| TMC2209 STEP               | D3       |                                |
-| TMC2209 DIR                | D4       |                                |
-| TMC2209 EN                 | D5       |                                |
-| Home endstop               | D6       |                                |
-| Max endstop                | D7       |                                |
-| Toggle switch              | D2       | INT0 capable                   |
-| Servo signal               | D9       | PWM                            |
-| Relay                      | D10      |                                |
-| TMC2209 UART TX (SoftSer)  | D11      |                                |
-| TMC2209 UART RX (SoftSer)  | D12      |                                |
-| Status LED                 | D13      | Onboard LED                    |
-| Rotary switch (ladder)     | A0       | Analog                         |
-| Detent switches (ladder)   | A1       | Analog (Option B only)         |
-| I2C SDA (Motor Shield)     | A4       | Shared with detent Option A    |
-| I2C SCL (Motor Shield)     | A5       | Shared with detent Option A    |
+| Signal                     | Feather Pin | Notes                              |
+|----------------------------|-------------|------------------------------------|
+| TMC2209 STEP               | D5          |                                    |
+| TMC2209 DIR                | D6          |                                    |
+| TMC2209 EN                 | D9          | Active LOW                         |
+| Home endstop               | D10         | FEEDBACK_LIMIT_DISTANCE/_DETENT    |
+| Max endstop                | D11         | FEEDBACK_LIMIT_DISTANCE/_DETENT    |
+| Toggle switch              | D12         | CONTROL_ROTARY                     |
+| Status LED                 | D13         | Onboard LED                        |
+| E-stop button (NC)         | A3          | Interrupt-capable (any GPIO)       |
+| Relay output               | A4          |                                    |
+| Rotary switch (ladder)     | A0          | CONTROL_ROTARY, analog             |
+| Detent switches (ladder)   | A1          | FEEDBACK_LIMIT_DETENT, analog      |
+| TMC2209 UART TX            | TX (Serial1)| Hardware UART — no SoftSerial      |
+| TMC2209 UART RX            | RX (Serial1)| Hardware UART                      |
 
-**Total digital pins used: 10 of 14 available (Nano)**
-**Total analog pins used: 2 of 6 (A0, A1)**
-Nano is viable for all configurations using resistor ladders for rotary + detent switches.
-Use Option A (individual pins 22–28) on Mega; Option B (ladder on A1) on Nano.
+**Total Feather pins used: 11** (of ~16 available GPIO)  
+D5, D6, D9–D13 on one rail; A0, A1, A3, A4 on the other.  
+SCL, SDA, A2, A5 remain free for future expansion (e.g., I2C display, extra sensor).
 
 ---
 
-## 7. Power Supply Recommendations
+## 8. Power Supply
 
-| Motor Type        | Motor Voltage | Arduino Supply | Notes                          |
-|-------------------|--------------|----------------|--------------------------------|
-| Stepper (shield)  | 12V, 2A      | 5V USB or VIN  | Shield has onboard 5V reg      |
-| Stepper (TMC2209) | 12–24V, 2A   | 5V separate    | Do NOT power TMC2209 from Nano |
-| Servo             | 5V, 1–2A     | 5V shared OK   | Use separate 5V if > 500mA    |
-| DC motor (shield) | 12V, 2A      | 5V USB or VIN  | Shield has onboard 5V reg      |
+| Rail         | Source                    | Notes                                  |
+|--------------|---------------------------|----------------------------------------|
+| Motor 12–24V | Separate DC supply, ≥2A   | Connect to TMC2209 + and - terminals   |
+| Feather 3.3V | USB or LiPo via Feather   | All GPIO logic; also powers TMC2209 VDD|
+| Common GND   | Shared between all rails  | Connect Feather GND to motor supply GND|
 
-Always connect Arduino GND and motor supply GND together (common ground).
+Do **not** power the motor supply from the Feather's 3.3V or USB 5V rail.
+Always common the grounds.

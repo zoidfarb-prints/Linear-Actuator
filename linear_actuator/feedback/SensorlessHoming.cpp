@@ -3,13 +3,12 @@
 // =============================================================================
 
 #include "SensorlessHoming.h"
+#include "../utils/MotionMath.h"
 
 #if defined(MOTOR_STEPPER_TMC2209) && defined(FEEDBACK_SENSORLESS)
 
-const float SensorlessHoming::_stopDistances[NUM_STOPS + 1] = STOP_DISTANCES_MM;
-
 SensorlessHoming::SensorlessHoming()
-    : _motor(nullptr), _homed(false), _stallDetected(false), _homingStartMs(0)
+    : _motor(nullptr), _homed(false), _stallDetected(false), _homingStartMs(0), _homingStartPos(0)
 {}
 
 bool SensorlessHoming::begin(MotorDriver* motor) {
@@ -27,6 +26,24 @@ bool SensorlessHoming::updateHoming() {
 
     if (_homingStartMs == 0) {
         _homingStartMs = millis();
+        _homingStartPos = _motor->getPosition();
+    }
+
+    // Force-home if motor has traveled the full rack length + margin without a stall.
+    // Covers cases where SGTHRS is too low to detect the endstop.
+    long traveled = abs(_motor->getPosition() - _homingStartPos);
+    long maxSteps  = (long)(HOMING_MAX_TRAVEL_MM * stepsPerMM());
+    if (traveled >= maxSteps) {
+        _motor->stop();
+        delay(50);
+        long backoffTarget = HOME_BACKOFF_STEPS * (-HOME_DIRECTION);
+        _motor->moveTo(backoffTarget);
+        while (_motor->isMoving()) { _motor->update(); }
+        _motor->setHome();
+        _homed = true;
+        _homingStartMs = 0;
+        DEBUG_PRINTLN(F("Homing: max travel reached — position forced to home."));
+        return true;
     }
 
     // Wait for motor to reach homing speed before checking stall
@@ -34,7 +51,18 @@ bool SensorlessHoming::updateHoming() {
         return false;
     }
 
-    // Check StallGuard via TMC2209 UART
+    // Log DIAG pin state every 200ms during homing.
+    // DIAG is open-drain active LOW: pulls to GND on stall, HIGH (via pullup) normally.
+    static unsigned long lastPrint = 0;
+    if (millis() - lastPrint > 200) {
+        lastPrint = millis();
+        uint32_t drv = _motor->getDrvStatus();
+        bool diag    = _motor->isStalled();
+        DEBUG_PRINT(F("DRV_STATUS: 0x")); Serial.print(drv, HEX);
+        DEBUG_PRINT(F("  CS_ACTUAL: ")); Serial.print((drv >> 16) & 0x1F);
+        DEBUG_PRINT(F("  DIAG: ")); Serial.println(diag ? F("HIGH (stall)") : F("LOW"));
+    }
+
     if (_motor->isStalled()) {
         _motor->stop();
         delay(50); // brief pause before backoff
@@ -64,7 +92,9 @@ bool SensorlessHoming::updateMoving(int targetStop) {
 }
 
 long SensorlessHoming::stepsForStop(int stopIndex) {
-    return mmToSteps(_stopDistances[stopIndex]);
+    // Stops are measured from home in the direction away from the endstop.
+    // Negate by HOME_DIRECTION so this works regardless of which end home is on.
+    return ::mmToSteps(g_stopPositionsMM[stopIndex]) * (-HOME_DIRECTION);
 }
 
 bool SensorlessHoming::isHomeTriggered() {
@@ -79,10 +109,6 @@ bool SensorlessHoming::isHomed() {
     return _homed;
 }
 
-long SensorlessHoming::mmToSteps(float mm) {
-    float stepsPerMM = (float)(STEPS_PER_REV * MICROSTEPS) /
-                       ((float)PINION_TEETH * RACK_PITCH_MM);
-    return (long)(mm * stepsPerMM);
-}
+// mmToSteps() now delegated to MotionMath.h
 
 #endif // TMC2209 + SENSORLESS

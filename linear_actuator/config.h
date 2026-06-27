@@ -1,49 +1,45 @@
 // =============================================================================
 // config.h — Linear Actuator Configuration
+// Target hardware: Adafruit ESP32-S2 Feather + Adafruit TMC2209 Breakout (#6121)
 // =============================================================================
-// All project settings live here. Change values to match your hardware.
+// All project settings live here. Change values to match your build.
 // Recompile after any change.
 // =============================================================================
 
 #pragma once
 
 // -----------------------------------------------------------------------------
-// MOTOR TYPE — select exactly one
+// MOTOR TYPE — TMC2209 stepper driver
 // -----------------------------------------------------------------------------
-#define MOTOR_STEPPER_SHIELD   // Stepper via Adafruit Motor Shield V2 (I2C)
-// #define MOTOR_STEPPER_TMC2209  // Stepper via TMC2209 (STEP/DIR + UART)
-// #define MOTOR_SERVO            // Continuous rotation servo
-// #define MOTOR_DC_SHIELD        // DC gear motor via Adafruit Motor Shield V2
+#define MOTOR_STEPPER_TMC2209  // Stepper via TMC2209 (STEP/DIR + UART)
 
 // -----------------------------------------------------------------------------
 // FEEDBACK TYPE — select exactly one
-// Some combinations are invalid (see comments)
 // -----------------------------------------------------------------------------
-// #define FEEDBACK_SENSORLESS    // Back-EMF/StallGuard — TMC2209 + stepper ONLY
-#define FEEDBACK_LIMIT_DISTANCE   // 2 endstops + rotation distance for stops
-// #define FEEDBACK_LIMIT_DETENT  // 2 endstops + detent switches per stop position
+#define FEEDBACK_SENSORLESS    // StallGuard sensorless endstops — no limit switches needed
+// #define FEEDBACK_LIMIT_DISTANCE   // 2 endstops + step count for stop positions
+// #define FEEDBACK_LIMIT_DETENT     // 2 endstops + switch per detent position
 
 // Compile-time guard: sensorless homing requires TMC2209
 #if defined(FEEDBACK_SENSORLESS) && !defined(MOTOR_STEPPER_TMC2209)
   #error "FEEDBACK_SENSORLESS requires MOTOR_STEPPER_TMC2209"
 #endif
 
-// Rotation distance feedback only valid with steppers
-#if defined(FEEDBACK_LIMIT_DISTANCE) && (defined(MOTOR_SERVO) || defined(MOTOR_DC_SHIELD))
-  #error "FEEDBACK_LIMIT_DISTANCE (rotation distance mode) only supported with stepper motors"
-#endif
-
 // -----------------------------------------------------------------------------
 // CONTROL INPUT — select exactly one
 // -----------------------------------------------------------------------------
-#define CONTROL_ROTARY            // 8-position rotary switch (resistor ladder)
-// #define CONTROL_SMART_OUTLET   // Smart outlet priority system (stub)
-// #define CONTROL_APP            // Smartphone app (stub)
+// #define CONTROL_ROTARY          // 8-position rotary switch (resistor ladder on A0)
+// #define CONTROL_SMART_OUTLET    // Smart outlet priority system (stub)
+// #define CONTROL_APP             // Smartphone app (stub)
+#define CONTROL_SERIAL_DEBUG      // Serial Monitor — open at SERIAL_BAUD, type 'help'
+// #define CONTROL_WIFI            // Web UI served from ESP32 (smartphone-friendly)
+                                   // NOTE: set NUM_STOPS to 7 when using CONTROL_WIFI
+                                   //       so gate count is configurable at runtime.
 
 // -----------------------------------------------------------------------------
 // POSITION CONFIGURATION
 // -----------------------------------------------------------------------------
-#define NUM_STOPS         7       // Number of selectable positions (max 7)
+#define NUM_STOPS         2       // Number of selectable positions (max 7)
                                   // Position 0 = disabled/home
 
 // Names for each stop (used in serial debug output)
@@ -51,137 +47,216 @@
                      "Stop 4", "Stop 5", "Stop 6", "Stop 7" }
 
 // -----------------------------------------------------------------------------
-// MOTION PARAMETERS (stepper only)
+// MOTION PARAMETERS
+// Hardware: LDO-42STH48-2004MAH motor + 15-tooth pinion + 20-tooth rack
 // -----------------------------------------------------------------------------
-// Physical rack & pinion geometry
-#define STEPS_PER_REV       200   // Motor steps per revolution (1.8° stepper)
-#define MICROSTEPS          16    // Microstepping divisor (1, 2, 4, 8, 16)
-#define PINION_TEETH        20    // Number of teeth on pinion gear
-#define RACK_PITCH_MM       2.0   // Distance between rack teeth in mm
 
-// Derived: steps per mm of linear travel
-// (STEPS_PER_REV * MICROSTEPS) / (PINION_TEETH * RACK_PITCH_MM)
-// Default: (200 * 16) / (20 * 2.0) = 80 steps/mm
+// Standard 1.8° step angle → 200 native steps/rev
+#define STEPS_PER_REV       200
 
-// Distance from home to each stop in mm
-// Index 0 = home (always 0), indices 1-7 = stop positions
-#define STOP_DISTANCES_MM { 0.0f, 20.0f, 40.0f, 60.0f, 80.0f, 100.0f, 120.0f, 140.0f }
+// Microstepping divisor (set via TMC2209 UART at startup)
+#define MICROSTEPS           16
 
-// Homing: direction to drive toward home switch
-// 1 = positive direction, -1 = negative direction
-#define HOME_DIRECTION      (-1)
+// Pinion: 15 teeth
+#define PINION_TEETH         15
+
+// Rack: 82.9mm / 20 teeth = 4.145mm tooth pitch
+#define RACK_PITCH_MM       4.145f
+
+// Derived motion values (for reference):
+//   Travel per revolution  = 15 × 4.145mm = 62.175mm
+//   Steps per mm (16× µs)  = (400 × 16) / 62.175 = ~102.94 steps/mm
+//   Steps per gate-to-gate = 82.9mm × 102.94 = ~8534 steps
+//   Endstop margin         = 1 tooth = 4.145mm = ~427 steps
+
+// -----------------------------------------------------------------------------
+// GEOMETRY-BASED STOP POSITIONS (sensorless mode, no training required)
+// These two parameters let the firmware compute gate positions analytically
+// from the known gear geometry rather than from EEPROM calibration.
+//
+// When FEEDBACK_SENSORLESS is active and no EEPROM calibration is present,
+// setup() calls computeStopPositions() to derive g_stopPositionsMM[] from:
+//   gate_1_mm = ENDSTOP_MARGIN_TEETH × RACK_PITCH_MM − backoff_mm
+//   gate_N_mm = gate_1_mm + (N−1) × STOP_SPACING_TEETH × RACK_PITCH_MM
+//
+// EEPROM calibration (training mode) always takes priority when present.
+// -----------------------------------------------------------------------------
+
+// Teeth of clearance between the physical hard endstop and gate 1 (and gate 7)
+#define ENDSTOP_MARGIN_TEETH    1
+
+// Pinion teeth of travel between adjacent gates (1 full rev + 5 teeth = 20)
+#define STOP_SPACING_TEETH     20
+
+// Fallback compile-time distances (used only if both EEPROM and geometry-compute
+// are unavailable — should not normally be reached with FEEDBACK_SENSORLESS).
+#define STOP_DISTANCES_MM { 0.0f, 3.7f, 86.6f, 169.5f, 252.4f, 335.3f, 418.2f, 501.1f }
+
+// Homing: direction to drive toward home endstop
+// 1 = positive step direction, -1 = negative step direction
+#define HOME_DIRECTION      (1)
 
 // Speed & acceleration
-#define MAX_SPEED_STEPS_PER_SEC   2000.0f
-#define HOMING_SPEED_STEPS_PER_SEC 500.0f
-#define ACCELERATION_STEPS_PER_SEC2 1000.0f
+// steps/mm ≈ 102.94, so:
+//   2000 steps/sec ≈ 19 mm/sec (normal moves)
+//   1500 steps/sec ≈ 15 mm/sec (homing — StallGuard needs speed to trigger reliably)
+#define MAX_SPEED_STEPS_PER_SEC      2000.0f
+#define HOMING_SPEED_STEPS_PER_SEC   500.0f
+#define ACCELERATION_STEPS_PER_SEC2  1000.0f
 
-// After homing, back off this many steps before zeroing position
-#define HOME_BACKOFF_STEPS  50
+// Maximum travel during homing before position is forced to home regardless of stall detection.
+// Set to full rack length + margin so a missed stall doesn't grind indefinitely.
+#define HOMING_MAX_TRAVEL_MM  ((float)(NUM_STOPS) * (float)(STOP_SPACING_TEETH) * RACK_PITCH_MM \
+                               + 2.0f * (float)(ENDSTOP_MARGIN_TEETH) * RACK_PITCH_MM + 25.0f)
 
-// -----------------------------------------------------------------------------
-// SERVO PARAMETERS (servo only)
-// -----------------------------------------------------------------------------
-// Servo "speed" is set by pulse width deviation from neutral (1500 µs)
-// Positive = one direction, negative = other direction
-#define SERVO_FWD_SPEED     100   // µs above neutral (1500+100 = 1600 µs)
-#define SERVO_REV_SPEED    (-100) // µs below neutral
-#define SERVO_STOP          0     // neutral
-
-// Time-based positioning: ms to travel between detent positions
-// Used with FEEDBACK_LIMIT_DETENT when servo is selected
-#define SERVO_TRAVEL_TIMEOUT_MS 5000  // abort if detent not reached in this time
-
-// -----------------------------------------------------------------------------
-// DC MOTOR PARAMETERS (DC motor only)
-// -----------------------------------------------------------------------------
-// Motor Shield channel: 1, 2, 3, or 4
-#define DC_MOTOR_CHANNEL    1
-// Speed 0-255
-#define DC_FWD_SPEED        200
-#define DC_REV_SPEED        200
-
-// Time-based positioning (same timeout as servo)
-#define DC_TRAVEL_TIMEOUT_MS 5000
-
-// -----------------------------------------------------------------------------
-// MOTOR SHIELD PARAMETERS (stepper via shield)
-// -----------------------------------------------------------------------------
-#define SHIELD_STEPPER_PORT 1     // Motor Shield stepper port: 1 or 2
-                                  // Port 1 = M1+M2, Port 2 = M3+M4
+// After homing, back off this many steps before zeroing position.
+// Endstop margin = 1 tooth = ~427 steps; backoff just needs to clear the switch.
+// 50 steps ≈ 0.49mm — conservative, well within the 4.145mm margin.
+#define HOME_BACKOFF_STEPS  257  // ~5mm at 51.47 steps/mm — clears backlash
 
 // -----------------------------------------------------------------------------
 // TMC2209 PARAMETERS
+// Adafruit TMC2209 Breakout (#6121) specifics:
+//   - R_SENSE: 0.11Ω (verify on your board — check silkscreen or schematic)
+//   - VDD: connect to 3.3V (Feather 3V3 pin) — board supports 3.3–5V logic
+//   - Current pot: hardware ceiling; UART current setting cannot exceed pot limit
+//   - UART: single-wire half-duplex on the board's "UART" pin
 // -----------------------------------------------------------------------------
-#define TMC2209_R_SENSE         0.11f   // Sense resistor value (Ω) — check board
-#define TMC2209_CURRENT_MA      800     // Run current in mA
-#define TMC2209_HOLD_CURRENT_MA 400     // Hold current (lower = less heat)
+#define TMC2209_R_SENSE         0.11f   // Sense resistor (Ω) — verify on your board
+#define TMC2209_CURRENT_MA       800    // Run current in mA — raise if stalls mid-travel
+#define TMC2209_HOLD_CURRENT_MA  150    // Hold current — motor held between moves (low = cool)
 
-// StallGuard threshold for sensorless homing (0-255, lower = more sensitive)
-#define TMC2209_STALL_THRESHOLD  10
+// StallGuard threshold (0–255, higher = more sensitive / triggers more easily)
+// Tune this empirically:
+//   too high = false stalls mid-move
+//   too low  = endstop not detected (motor grinds against stop)
+// Start at 50 and increase by 10 until homing triggers reliably, then back off 5.
+#define TMC2209_STALL_THRESHOLD   50
 
-// UART address (0-3, set via MS1/MS2 pins on TMC2209)
-#define TMC2209_ADDRESS         0
+// UART address (0–3, set by MS1/MS2 pins — Adafruit board default is 0)
+#define TMC2209_ADDRESS            0
 
 // -----------------------------------------------------------------------------
-// PIN ASSIGNMENTS
-// Defaults target Arduino Mega. See WIRING.md for Nano-compatible pinout.
+// PIN ASSIGNMENTS — Adafruit ESP32-S2 Feather
+// All GPIO are 3.3V logic. Any pin can trigger interrupts.
+// Serial1 (RX/TX header pins) used for TMC2209 UART — no SoftwareSerial needed.
 // -----------------------------------------------------------------------------
 
-// -- TMC2209 pins --
-#define PIN_TMC_STEP        3
-#define PIN_TMC_DIR         4
-#define PIN_TMC_EN          5   // Active LOW
-// TMC2209 UART: wire PDN_UART to Serial1 RX+TX via 1kΩ resistor (Mega pin 18/19)
-// On Nano: use SoftwareSerial on pins 10/11 (edit StepperTMC2209Driver.cpp)
+// -- TMC2209 control pins --
+#define PIN_TMC_STEP        5   // D5
+#define PIN_TMC_DIR         6   // D6
+#define PIN_TMC_EN          9   // D9  (active LOW)
+#define PIN_TMC_DIAG        A2  // DIAG — TMC2209 drives HIGH when SG_RESULT < SGTHRS*2
+// TMC2209 UART: wire Feather TX → 1kΩ → board UART pin; Feather RX → same node
+// Serial1 is automatically on the RX/TX header pins — no pin defines needed
 
-// -- Servo pin --
-#define PIN_SERVO           9   // Must be PWM-capable
+// -- Endstop pins (FEEDBACK_LIMIT_DISTANCE and FEEDBACK_LIMIT_DETENT) --
+#define PIN_ENDSTOP_HOME   10   // D10 — NC switch, pulls LOW when triggered
+#define PIN_ENDSTOP_MAX    11   // D11 — NC switch, pulls LOW when triggered
 
-// -- Endstop pins (feedback options 1 and 2) --
-#define PIN_ENDSTOP_HOME    6   // Home/min limit switch — NC, pulls LOW when triggered
-#define PIN_ENDSTOP_MAX     7   // Max travel limit switch — NC, pulls LOW when triggered
+// -- Detent switch pins (FEEDBACK_LIMIT_DETENT only) --
+// Use resistor ladder on A1 (single analog pin) — see WIRING.md
+#define PIN_DETENT_ANALOG   A1  // Resistor ladder for up to 7 detent switches
 
-// -- Detent switch pins (feedback option 3, one per stop) --
-// NC switches: normally LOW (closed to GND), open = HIGH when triggered
-// Alternatively wire as resistor ladder on one analog pin — see WIRING.md
-// Using individual pins here for clarity; combine with resistor ladder to save pins
-#define PIN_DETENT_BASE     22  // Mega pins 22-28 (7 switches)
-                                // For Nano: use A1-A5 as digital + resistor ladder
-
-// -- Rotary switch pin (analog resistor ladder) --
+// -- Rotary switch (CONTROL_ROTARY) --
+// 3.3V pull-up, 12-bit ADC (0–4095) — see RotaryControl.cpp for thresholds
 #define PIN_ROTARY          A0
 
-// -- Toggle switch pin --
-#define PIN_TOGGLE          2   // Interrupt-capable pin preferred
+// -- Toggle switch (CONTROL_ROTARY) --
+#define PIN_TOGGLE         12   // D12 — NC to GND; LOW = enabled
 
-// -- Relay output pin --
-#define PIN_RELAY           10  // HIGH = relay energized
+// -- E-stop button --
+// NC momentary: one terminal to PIN_ESTOP, other to GND.
+// Normal: pin LOW (contacts closed). Triggered/broken: pin HIGH → RISING interrupt.
+// Any GPIO on ESP32-S2 supports interrupts — not restricted to a specific pin.
+#define PIN_ESTOP           A3  // Interrupt-capable (all ESP32 GPIOs are)
 
-// -- Status LED (optional) --
-#define PIN_LED             13  // Onboard LED
+// -- Relay output --
+#define PIN_RELAY           A4  // HIGH = relay energized
+
+// -- Status LED --
+#define PIN_LED            13   // D13 — onboard LED on ESP32-S2 Feather
 
 // -----------------------------------------------------------------------------
 // RELAY OUTPUT CONFIGURATION
 // -----------------------------------------------------------------------------
-// Relay is ON when: system enabled (toggle) AND actuator is at a valid stop
-#define RELAY_ON_DELAY_MS       0     // ms to wait after reaching stop before relay ON
-#define RELAY_OFF_DELAY_MS    500     // ms to wait after leaving stop / disabling before relay OFF
-#define RELAY_ACTIVE_HIGH      true   // true = HIGH energizes relay, false = LOW energizes
+#define RELAY_ON_DELAY_MS       0     // ms after reaching stop before relay ON
+#define RELAY_OFF_DELAY_MS    500     // ms after leaving stop before relay OFF
+#define RELAY_ACTIVE_HIGH      true   // true = HIGH energizes relay
+
+// -----------------------------------------------------------------------------
+// TRAINING MODE PARAMETERS (TMC2209 sensorless calibration)
+// -----------------------------------------------------------------------------
+// Speed during training (steps/sec). Slow enough for reliable stall detection.
+// Lower if stalls aren't detected consistently.
+#define TRAINING_SPEED_STEPS_PER_SEC    300.0f
+
+// Steps to back off from home endstop before zeroing position
+#define TRAINING_HOME_BACKOFF_STEPS      20
+
+// Verify pass tolerance: stall must occur within this fraction of trained distance
+// 0.08 = ±8%. Increase if your mechanism has variability.
+#define TRAINING_VERIFY_TOLERANCE       0.08f
+
+// Settle time (ms) before stall detection activates after motion starts
+#define TRAINING_STALL_SETTLE_MS        400
+
+// Pause (ms) between verify steps to let motor fully stop
+#define TRAINING_VERIFY_PAUSE_MS        600
+
+// -----------------------------------------------------------------------------
+// STALLGUARD AUTO-TUNE PARAMETERS
+// autotune command: binary-searches SGTHRS to find the minimum value that
+// reliably detects the endstop stall without false-stalling mid-travel.
+// -----------------------------------------------------------------------------
+
+// Maximum travel distance during each attempt (mm).
+// Autotune positions itself exactly this far from the endstop before starting,
+// so each attempt is a short run-to-endstop-and-back. 15mm keeps it snappy.
+#define AUTOTUNE_SEARCH_MM          15.0f
+
+// Stall settle time before checking for stall each attempt (ms).
+// Must be long enough for motor to reach full speed.
+#define AUTOTUNE_SETTLE_MS          450
+
+// If stall fires within the first N% of expected travel, classify as false stall.
+// Lower = more tolerant of early stalls (better for non-rigid mechanisms).
+// Higher = stricter (better for rigid mechanisms, separates zones more clearly).
+// For a non-rigid mechanism start at 25 and decrease if false stalls are rejected.
+#define AUTOTUNE_FALSE_STALL_PCT    25
+
+// Safety margin added to the minimum working SGTHRS.
+// Larger = more headroom against false stalls; smaller = more sensitive.
+#define AUTOTUNE_MARGIN             15
+
+// Pause after returning to start before next attempt (ms)
+#define AUTOTUNE_BACK_OFF_PAUSE_MS  300
 
 // -----------------------------------------------------------------------------
 // SMART OUTLET CONTROL (stub — future implementation)
 // -----------------------------------------------------------------------------
-// Number of monitored outlets
-#define SMART_OUTLET_COUNT  7
-// Debounce time in ms (how long an outlet must be ON before it "wins")
-#define SMART_OUTLET_DEBOUNCE_MS 500
+#define SMART_OUTLET_COUNT          7
+#define SMART_OUTLET_DEBOUNCE_MS  500
 
 // -----------------------------------------------------------------------------
-// SERIAL DEBUG
+// WIFI CONTROL (CONTROL_WIFI only)
+// Default: AP mode — ESP32 creates its own hotspot. Connect phone to the SSID
+// below, then open http://192.168.4.1 in a browser.
+//
+// Station mode: uncomment WIFI_STA_SSID / WIFI_STA_PASS to join existing WiFi.
+// The IP address will be printed to Serial on boot.
 // -----------------------------------------------------------------------------
-#define SERIAL_BAUD         115200
-#define DEBUG_ENABLED       true   // Set false to disable all Serial output
+#define WIFI_AP_SSID        "DustGate"   // Hotspot name
+#define WIFI_AP_PASS        ""            // Empty = open (no password)
+// #define WIFI_STA_SSID    "your-network-name"
+// #define WIFI_STA_PASS    "your-password"
+#define WIFI_PORT           80
+
+// -----------------------------------------------------------------------------
+// SERIAL / DEBUG
+// -----------------------------------------------------------------------------
+#define SERIAL_BAUD       115200
+#define DEBUG_ENABLED       true   // Set false to suppress all Serial output
 
 #if DEBUG_ENABLED
   #define DEBUG_PRINT(x)    Serial.print(x)

@@ -62,10 +62,14 @@ void RelayOutput::forceOff() {
 }
 
 void RelayOutput::setRelay(bool on) {
-    _relayOn = on;
     bool pinState = RELAY_ACTIVE_HIGH ? on : !on;
     digitalWrite(PIN_RELAY, pinState ? HIGH : LOW);
 
-    DEBUG_PRINT(F("Relay: "));
-    DEBUG_PRINTLN(on ? F("ON") : F("OFF"));
+    if (on != _relayOn) {
+        _relayOn = on;
+        DEBUG_PRINT(F("Relay: "));
+        DEBUG_PRINTLN(on ? F("ON") : F("OFF"));
+    } else {
+        _relayOn = on;
+    }
 }
