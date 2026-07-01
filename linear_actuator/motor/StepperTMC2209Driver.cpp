@@ -26,6 +26,11 @@ bool StepperTMC2209Driver::begin() {
 
     // Configure driver
     _driver.begin();
+    // I_scale_analog defaults to 1 on power-on: uses external VREF (pot on Adafruit board).
+    // Clearing it forces UART current control via rms_current(), which is required for
+    // StallGuard to work — without adequate current, SG_RESULT is 0 on every read.
+    _driver.I_scale_analog(false);
+    _driver.internal_Rsense(false);             // Use external sense resistors (R_SENSE = 0.11Ω)
     _driver.toff(5);                            // Enable driver (must be > 0)
     // rms_current(run_mA, holdMultiplier): holdMultiplier = holdMA / runMA
     // Without the second arg the library defaults to 0.5 — ignores TMC2209_HOLD_CURRENT_MA.
@@ -111,17 +116,26 @@ void StepperTMC2209Driver::startHomingWithParams(float speedStepsPerSec, uint8_t
 
 #ifdef FEEDBACK_SENSORLESS
     // Enable StallGuard for sensorless detection
-    _driver.en_spreadCycle(true);   // SpreadCycle required for StallGuard
+    // Direct GCONF write — avoids read-modify-write silently restoring I_scale_analog=1.
+    // Required bits for homing: en_spreadCycle=1, pdn_disable=1, mstep_reg_select=1, multistep_filt=1
+    // I_scale_analog=0 forces UART current control (ignores onboard pot if present)
+    _driver.GCONF(0x1C4); // 0b1_1100_0100: I_scale=0, Rsense=ext, SpreadCycle, PDN_uart, mstep_reg, multistep_filt
     _driver.SGTHRS(stallThreshold);
-    // TCOOLTHRS: activate StallGuard only at >= 50% of homing speed.
-    // 0xFFFFF would activate at standstill — DIAG fires LOW immediately before
-    // the motor moves, causing false stalls at 0mm.
-    // Formula: f_CLK(12MHz) / v_min = 24,000,000 / speedStepsPerSec
-    uint32_t tcool = (speedStepsPerSec > 1.0f)
-        ? (uint32_t)(24000000.0f / speedStepsPerSec)
-        : 0xFFFFF;
-    _driver.TCOOLTHRS(tcool);
-    DEBUG_PRINT(F("  TCOOLTHRS: ")); Serial.println(tcool);
+    _driver.TCOOLTHRS(0xFFFFF); // maximum window — StallGuard active at all motor speeds
+
+    // Readback: confirm writes actually landed
+    uint8_t  sgthrs_rb  = (uint8_t)_driver.SGTHRS();
+    uint32_t gconf_rb   = _driver.GCONF();
+    bool     spread_rb  = (gconf_rb >> 2) & 0x01;
+    bool     pdn_rb     = (gconf_rb >> 6) & 0x01;
+    DEBUG_PRINT(F("  TCOOLTHRS: 0xFFFFF (max)  SGTHRS written: ")); Serial.println(stallThreshold);
+    DEBUG_PRINT(F("  SGTHRS readback: ")); Serial.print(sgthrs_rb);
+    Serial.println((sgthrs_rb == stallThreshold) ? F(" OK") : F(" MISMATCH — write failed!"));
+    bool     iscale_rb  = (gconf_rb >> 0) & 0x01;
+    DEBUG_PRINT(F("  GCONF raw: 0x")); Serial.println(gconf_rb, HEX);
+    DEBUG_PRINT(F("  GCONF.I_scale_analog: ")); Serial.println(iscale_rb  ? F("1 (USING POT — overrides rms_current, StallGuard likely broken!)") : F("0 (UART current — good)"));
+    DEBUG_PRINT(F("  GCONF.en_spreadCycle: ")); Serial.println(spread_rb  ? F("1 (SpreadCycle ON)") : F("0 (StealthChop — StallGuard INACTIVE)"));
+    DEBUG_PRINT(F("  GCONF.pdn_disable:    ")); Serial.println(pdn_rb     ? F("1 (UART active — good)") : F("0 (PDN pin controls mode — UART writes to GCONF may not stick)"));
 #endif
 
     _stepper.setSpeed(speedStepsPerSec * HOME_DIRECTION);
@@ -181,6 +195,10 @@ uint32_t StepperTMC2209Driver::getDrvStatus() {
     return _driver.DRV_STATUS();
 }
 
+uint32_t StepperTMC2209Driver::getTStep() {
+    return _driver.TSTEP();
+}
+
 bool StepperTMC2209Driver::isStalled() {
     // DIAG is push-pull active HIGH: TMC2209 drives LOW normally, HIGH on stall.
     // INPUT_PULLUP is harmless (push-pull overrides it) and keeps pin defined if disconnected.
@@ -196,6 +214,7 @@ void StepperTMC2209Driver::printDriverRegs() {
     uint32_t chopconf = _driver.CHOPCONF();
     uint32_t ioinput  = _driver.IOIN();
     uint32_t tcool    = _driver.TCOOLTHRS();
+    uint8_t  sgthrs   = (uint8_t)_driver.SGTHRS();
     uint32_t drv      = _driver.DRV_STATUS();
 
     Serial.println(F(""));
@@ -215,20 +234,25 @@ void StepperTMC2209Driver::printDriverRegs() {
 
     Serial.print(F("  TCOOLTHRS:  0x")); Serial.println(tcool, HEX);
     Serial.println(tcool > 0 ? F("    (StallGuard speed window active)") : F("    WARNING: 0 — StallGuard disabled! Write not landing?"));
+    Serial.print(F("  SGTHRS:     ")); Serial.print(sgthrs);
+    Serial.println(sgthrs > 0 ? F("  (write confirmed)") : F("  WARNING: 0 — write may not have landed!"));
 
     Serial.print(F("  IOIN:       0x")); Serial.println(ioinput, HEX);
     Serial.print(F("    VERSION    = 0x")); Serial.println((ioinput >> 24) & 0xFF, HEX);
 
     Serial.print(F("  DRV_STATUS: 0x")); Serial.println(drv, HEX);
-    uint8_t  cs_actual  = (drv >> 16) & 0x1F;  // bits [20:16] = CS_ACTUAL
+    uint16_t sg_result  = drv & 0x1FF;          // bits [8:0]
+    uint8_t  cs_actual  = (drv >> 16) & 0x1F;   // bits [20:16] = CS_ACTUAL
     bool     stst        = (drv >> 31) & 0x01;
     bool     stealth_bit = (drv >> 30) & 0x01;
     bool diag_state = digitalRead(PIN_TMC_DIAG);
+    Serial.print(F("    SG_RESULT  = ")); Serial.print(sg_result);
+    Serial.println(F("  (0=max stall load, 511=no load; DIAG fires when < SGTHRS*2)"));
     Serial.print(F("    CS_ACTUAL  = ")); Serial.print(cs_actual);
     Serial.print(F(" / 31  ("));
     Serial.print((uint32_t)cs_actual * 100 / 31); Serial.println(F("% of run current)"));
     Serial.print(F("    standstill = ")); Serial.println(stst);
-    Serial.print(F("    stealth    = ")); Serial.println(stealth_bit ? F("1 (StealthChop active)") : F("0 (SpreadCycle active)"));
+    Serial.print(F("    stealth    = ")); Serial.println(stealth_bit ? F("1 (StealthChop — StallGuard INACTIVE)") : F("0 (SpreadCycle — StallGuard ok)"));
     Serial.print(F("  DIAG pin:   ")); Serial.println(diag_state ? F("HIGH (stall asserted)") : F("LOW (normal)"));
 
     Serial.println(F("============================="));

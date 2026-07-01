@@ -13,6 +13,7 @@ class LimitSwitchDistance : public FeedbackSystem {
 public:
     LimitSwitchDistance();
     bool begin(MotorDriver* motor) override;
+    void resetHoming() override;
     bool updateHoming() override;
     bool updateMoving(int targetStop) override;
     long stepsForStop(int stopIndex) override;
@@ -27,6 +28,9 @@ private:
 
     bool readHomeSwitch();
     bool readMaxSwitch();
+    void pollEndstopLog();
+
+    bool _lastHomeState;
 };
 
 #endif // FEEDBACK_LIMIT_DISTANCE

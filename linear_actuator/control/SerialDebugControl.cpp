@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "SerialDebugControl.h"
+#include "../utils/MotionMath.h"
 
 #ifdef CONTROL_SERIAL_DEBUG
 
@@ -149,21 +150,10 @@ void SerialDebugControl::processLine(const String& line) {
         Serial.println(F("[DEBUG] Homing requested."));
 
     } else if (cmd == "train") {
-#ifdef MOTOR_STEPPER_TMC2209
-        _trainPending = true;
-        Serial.println(F("[DEBUG] Training mode requested."));
-#else
-        Serial.println(F("[DEBUG] Training requires MOTOR_STEPPER_TMC2209."));
-#endif
+        Serial.println(F("[DEBUG] 'train' is reserved for the setup agent."));
 
     } else if (cmd == "autotune") {
-#ifdef MOTOR_STEPPER_TMC2209
-        _autotunePending = true;
-        Serial.println(F("[AUTOTUNE] Requested. Position motor within ~50mm of home endstop, then type 'autotune'."));
-        Serial.println(F("[AUTOTUNE] Starting binary-search for optimal SGTHRS..."));
-#else
-        Serial.println(F("[AUTOTUNE] Requires MOTOR_STEPPER_TMC2209."));
-#endif
+        Serial.println(F("[DEBUG] 'autotune' is reserved for the setup agent."));
 
     } else if (cmd == "gconf") {
         _gconfPending = true;
@@ -187,24 +177,10 @@ void SerialDebugControl::processLine(const String& line) {
         Serial.println(F("[DEBUG] Calibration erase requested — config.h defaults will be used."));
 
     } else if (cmd.startsWith("sgthrs ")) {
-        int val = cmd.substring(7).toInt();
-        if (val >= 0 && val <= 255) {
-            _stallThreshold = val;
-            Serial.print(F("[TUNE] StallGuard threshold set to: ")); Serial.println(val);
-            Serial.println(F("[TUNE] Type 'home' to apply. When working, update TMC2209_STALL_THRESHOLD in config.h."));
-        } else {
-            Serial.println(F("[TUNE] sgthrs requires a value 0–255."));
-        }
+        Serial.println(F("[DEBUG] 'sgthrs' is reserved for the setup agent."));
 
     } else if (cmd.startsWith("homespeed ")) {
-        float val = cmd.substring(10).toFloat();
-        if (val >= 100.0f && val <= 5000.0f) {
-            _homeSpeed = val;
-            Serial.print(F("[TUNE] Homing speed set to: ")); Serial.print(val, 0); Serial.println(F(" steps/sec"));
-            Serial.println(F("[TUNE] Type 'home' to apply. When working, update HOMING_SPEED_STEPS_PER_SEC in config.h."));
-        } else {
-            Serial.println(F("[TUNE] homespeed requires a value 100–5000."));
-        }
+        Serial.println(F("[DEBUG] 'homespeed' is reserved for the setup agent."));
 
     } else if (cmd == "status") {
         printStatus();
@@ -230,6 +206,17 @@ void SerialDebugControl::printStatus() {
     Serial.print(F("  Homing speed:      "));
     if (_homeSpeed < 0) { Serial.print(F("config.h default (")); Serial.print(HOMING_SPEED_STEPS_PER_SEC, 0); Serial.println(F(" steps/sec)")); }
     else { Serial.print(_homeSpeed, 0); Serial.println(F(" steps/sec")); }
+#ifdef FEEDBACK_LIMIT_DISTANCE
+    Serial.print(F("  Home endstop:      "));
+    Serial.println(digitalRead(PIN_ENDSTOP_HOME) == HIGH ? F("TRIGGERED") : F("open"));
+#endif
+    Serial.println(F("  Stop positions (from g_stopPositionsMM[]):"));
+    for (int i = 0; i <= NUM_STOPS; i++) {
+        Serial.print(F("    [")); Serial.print(i); Serial.print(F("]  "));
+        Serial.print(g_stopPositionsMM[i], 2); Serial.print(F(" mm  = "));
+        long steps = (long)(g_stopPositionsMM[i] * stepsPerMM()) * (-HOME_DIRECTION);
+        Serial.print(steps); Serial.println(F(" steps"));
+    }
     Serial.println(F("--------------"));
 }
 
@@ -241,14 +228,10 @@ void SerialDebugControl::printHelp() {
     Serial.println(F("  disable           Toggle switch OFF (drives to home)"));
     Serial.println(F("  estop             Immediate stop (latches until 'home')"));
     Serial.println(F("  home              Re-trigger homing sequence"));
-    Serial.println(F("  train             Run sensorless calibration wizard"));
-    Serial.println(F("  autotune          Auto-search optimal StallGuard threshold"));
-    Serial.println(F("  gconf             Read GCONF + CHOPCONF from driver (verify writes landed)"));
-    Serial.println(F("  clearcal          Erase EEPROM calibration"));
     Serial.println(F("  jog <mm>          Move relative: + = away from home, - = toward home"));
-    Serial.println(F("  sgthrs <0-255>    Set StallGuard threshold live"));
-    Serial.println(F("  homespeed <n>     Set homing speed live (steps/sec)"));
-    Serial.println(F("  status            Print current state and tune values"));
+    Serial.println(F("  clearcal          Erase EEPROM calibration (reload from config.h)"));
+    Serial.println(F("  gconf             Read GCONF + CHOPCONF from driver"));
+    Serial.println(F("  status            Print state, stop positions, endstop"));
     Serial.println(F("  help              Show this list"));
     Serial.println(F("============================"));
     Serial.println(F(""));

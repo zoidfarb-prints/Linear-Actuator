@@ -41,10 +41,22 @@ void AutoTuner::begin(float testSpeedStepsPerSec) {
     Serial.print(F("  Max travel steps: ")); Serial.println(_maxTravelSteps);
     Serial.print(F("  False-stall steps: ")); Serial.println(_falseStallSteps);
 
-    // Move to autotune start position: AUTOTUNE_SEARCH_MM away from the endstop,
-    // in the direction opposite to HOME_DIRECTION. Ensures motor has room to run
-    // before hitting the endstop on each attempt.
-    long setupPos = _motor->getPosition() + (long)(_maxTravelSteps * (-HOME_DIRECTION));
+    // Physical endstop position in AccelStepper coordinates (after homing):
+    // setHome() zeroed the position HOME_BACKOFF_STEPS away from the endstop,
+    // so the endstop is at +HOME_BACKOFF_STEPS * HOME_DIRECTION from position 0.
+    long endstopPos = (long)(HOME_BACKOFF_STEPS) * HOME_DIRECTION;
+
+    // Start position: AUTOTUNE_SEARCH_MM away from the PHYSICAL endstop (not from home).
+    // Without this anchor, the drive window undershoots the endstop by the backoff distance.
+    long searchSteps = (long)(AUTOTUNE_SEARCH_MM * spm);
+    long setupPos = endstopPos + searchSteps * (-HOME_DIRECTION);
+
+    // Max travel = retract distance + overshoot so approach always exceeds retract.
+    // Ensures the motor contacts the endstop even if backlash causes a short-stop.
+    // Travel limit fires only if no stall occurs within this window.
+    _maxTravelSteps = searchSteps + (long)(AUTOTUNE_OVERSHOOT_MM * spm);
+
+    Serial.print(F("  Endstop pos (steps): ")); Serial.println(endstopPos);
     Serial.print(F("  Moving to start position (step ")); Serial.print(setupPos); Serial.println(F(")..."));
     Serial.println(F("  Binary search SGTHRS 1–254. Please wait..."));
     Serial.println(F(""));

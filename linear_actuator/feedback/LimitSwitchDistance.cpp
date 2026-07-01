@@ -8,8 +8,13 @@
 #ifdef FEEDBACK_LIMIT_DISTANCE
 
 LimitSwitchDistance::LimitSwitchDistance()
-    : _motor(nullptr), _homed(false), _backingOff(false)
+    : _motor(nullptr), _homed(false), _backingOff(false), _lastHomeState(false)
 {}
+
+void LimitSwitchDistance::resetHoming() {
+    _homed      = false;
+    _backingOff = false;
+}
 
 bool LimitSwitchDistance::begin(MotorDriver* motor) {
     _motor = motor;
@@ -19,11 +24,23 @@ bool LimitSwitchDistance::begin(MotorDriver* motor) {
     pinMode(PIN_ENDSTOP_HOME, INPUT_PULLUP);
     pinMode(PIN_ENDSTOP_MAX, INPUT_PULLUP);
 
-    DEBUG_PRINTLN(F("LimitSwitchDistance initialized."));
+    _lastHomeState = readHomeSwitch();
+    DEBUG_PRINT(F("LimitSwitchDistance initialized. Home endstop: "));
+    DEBUG_PRINTLN(_lastHomeState ? F("TRIGGERED") : F("open"));
     return true;
 }
 
+void LimitSwitchDistance::pollEndstopLog() {
+    bool current = readHomeSwitch();
+    if (current != _lastHomeState) {
+        _lastHomeState = current;
+        DEBUG_PRINT(F("[ENDSTOP] Home: "));
+        DEBUG_PRINTLN(current ? F("TRIGGERED") : F("open"));
+    }
+}
+
 bool LimitSwitchDistance::updateHoming() {
+    pollEndstopLog();
     if (_homed) return true;
 
     if (_backingOff) {
@@ -43,8 +60,9 @@ bool LimitSwitchDistance::updateHoming() {
         _motor->stop();
         delay(20);
 
-        // Back off so switch is no longer triggered
-        long backoffTarget = HOME_BACKOFF_STEPS * (-HOME_DIRECTION);
+        // Backoff is RELATIVE to the trigger position.
+        // moveTo(absolute) from an arbitrary position would crash the carriage.
+        long backoffTarget = _motor->getPosition() + HOME_BACKOFF_STEPS * (-HOME_DIRECTION);
         _motor->moveTo(backoffTarget);
         _backingOff = true;
 
@@ -55,6 +73,7 @@ bool LimitSwitchDistance::updateHoming() {
 }
 
 bool LimitSwitchDistance::updateMoving(int /*targetStop*/) {
+    pollEndstopLog();
     // Stop if max endstop triggered during normal motion (safety)
     if (readMaxSwitch()) {
         _motor->stop();
@@ -67,7 +86,9 @@ bool LimitSwitchDistance::updateMoving(int /*targetStop*/) {
 }
 
 long LimitSwitchDistance::stepsForStop(int stopIndex) {
-    return ::mmToSteps(g_stopPositionsMM[stopIndex]);
+    // Negate by HOME_DIRECTION: with HOME_DIRECTION=1, gates are in the negative
+    // step direction from home (motor backs away from endstop toward gates).
+    return ::mmToSteps(g_stopPositionsMM[stopIndex]) * (-HOME_DIRECTION);
 }
 
 bool LimitSwitchDistance::isHomeTriggered() {
@@ -83,8 +104,11 @@ bool LimitSwitchDistance::isHomed() {
 }
 
 bool LimitSwitchDistance::readHomeSwitch() {
-    // NC switch: LOW = triggered (switch opened)
-    return digitalRead(PIN_ENDSTOP_HOME) == LOW;
+    // NC switch wired between pin and GND, INPUT_PULLUP:
+    //   Normal (contacts closed): pin pulled to GND → LOW
+    //   Triggered (contacts open): pullup wins → HIGH
+    // Also fail-safe: broken wire → pin HIGH → reads as triggered → motor stops.
+    return digitalRead(PIN_ENDSTOP_HOME) == HIGH;
 }
 
 bool LimitSwitchDistance::readMaxSwitch() {

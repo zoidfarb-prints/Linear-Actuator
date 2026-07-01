@@ -29,6 +29,7 @@ public:
     // Sensorless homing: check StallGuard flag via UART
     bool isStalled();
     uint32_t getDrvStatus(); // raw DRV_STATUS register (for diagnostics)
+    uint32_t getTStep();     // TSTEP register — actual step timing; 0 = motor stopped
 
     // Diagnostic: read GCONF, CHOPCONF, TCOOLTHRS from hardware and print to Serial.
     // Use the 'gconf' serial command to call this and verify writes are landing.

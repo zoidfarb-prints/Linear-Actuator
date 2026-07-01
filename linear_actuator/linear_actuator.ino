@@ -43,14 +43,15 @@ bool  g_autotuneDone   = false;
 // Positions are relative to code home (position 0), which is set after homing
 // backoff: the motor stalls at the physical endstop, then reverses HOME_BACKOFF_STEPS.
 //
-// gate_1_mm = (endstop margin in mm) − (backoff in mm)
-//           = ENDSTOP_MARGIN_TEETH × RACK_PITCH_MM − HOME_BACKOFF_STEPS / stepsPerMM()
+// gate_1_mm = (measured steps from endstop to gate 1 − backoff steps) / stepsPerMM()
+//           = (ENDSTOP_MARGIN_STEPS − HOME_BACKOFF_STEPS) / stepsPerMM()
 // gate_N_mm = gate_1_mm + (N−1) × STOP_SPACING_TEETH × RACK_PITCH_MM
 //
-// Tune HOME_BACKOFF_STEPS if gates feel slightly off — each step ≈ 0.0097mm.
+// ENDSTOP_MARGIN_STEPS is measured empirically (see config.h).
+// Tune HOME_BACKOFF_STEPS if gates feel slightly off — each step ≈ 0.019mm.
 void computeStopPositions() {
     float backoffMM   = (float)HOME_BACKOFF_STEPS / stepsPerMM();
-    float gate1MM     = (float)ENDSTOP_MARGIN_TEETH * RACK_PITCH_MM - backoffMM;
+    float gate1MM     = (float)(ENDSTOP_MARGIN_STEPS - HOME_BACKOFF_STEPS) / stepsPerMM();
     float spacingMM   = (float)STOP_SPACING_TEETH   * RACK_PITCH_MM;
 
     g_stopPositionsMM[0] = 0.0f; // home/parked (code origin, just past endstop)
@@ -76,18 +77,10 @@ void loadCalibration() {
         DEBUG_PRINTLN(F("Loaded calibration from EEPROM."));
         CalibrationStore::print(cal);
     } else {
-#ifdef FEEDBACK_SENSORLESS
-        // Sensorless mode with known geometry: derive positions mathematically.
-        // No training run needed — positions follow directly from gear math.
+        // No EEPROM data — derive positions from gear geometry.
+        // Works for both sensorless and limit-switch modes: the math only
+        // depends on the physical rack/pinion dimensions, not how home is detected.
         computeStopPositions();
-#else
-        // Limit-switch modes: fall back to STOP_DISTANCES_MM from config.h
-        const float defaults[] = STOP_DISTANCES_MM;
-        for (int i = 0; i <= NUM_STOPS; i++) {
-            g_stopPositionsMM[i] = defaults[i];
-        }
-        DEBUG_PRINTLN(F("No EEPROM calibration — using config.h defaults."));
-#endif
     }
 }
 
@@ -150,6 +143,7 @@ TrainingMode* trainer = nullptr;
 // reliable execution regardless of flash cache state.
 // =============================================================================
 volatile bool g_eStopTriggered = false;
+bool          g_hardwareFault  = false; // set when begin() fails — not clearable without reset
 
 void IRAM_ATTR eStopISR() {
     // Fast-path: cut motor enable immediately.
@@ -211,6 +205,8 @@ void setup() {
 
     if (!ok) {
         DEBUG_PRINTLN(F("INIT FAILED — check wiring and config.h"));
+        DEBUG_PRINTLN(F("Motion commands are disabled. Fix wiring and reset."));
+        g_hardwareFault = true;
         currentState = STATE_ERROR;
         return;
     }
@@ -262,7 +258,9 @@ void loop() {
     }
 
     if (control.consumeHomeRequest() && currentState != STATE_HOMING) {
-        if (digitalRead(PIN_ESTOP) == LOW) {
+        if (g_hardwareFault) {
+            DEBUG_PRINTLN(F("[ERROR] Hardware fault — fix wiring and reset before homing."));
+        } else if (digitalRead(PIN_ESTOP) == LOW) {
             DEBUG_PRINTLN(F("[ESTOP] Cleared. Re-homing..."));
             g_eStopTriggered = false;
             motor.enable(true);
@@ -276,11 +274,15 @@ void loop() {
     if (control.consumeTrainRequest() &&
         currentState != STATE_TRAINING &&
         currentState != STATE_HOMING) {
-        if (trainer) { delete trainer; trainer = nullptr; }
-        trainer = new TrainingMode(&motor);
-        trainer->begin();
-        relay.forceOff();
-        currentState = STATE_TRAINING;
+        if (g_hardwareFault) {
+            DEBUG_PRINTLN(F("[ERROR] Hardware fault — fix wiring and reset before training."));
+        } else {
+            if (trainer) { delete trainer; trainer = nullptr; }
+            trainer = new TrainingMode(&motor);
+            trainer->begin();
+            relay.forceOff();
+            currentState = STATE_TRAINING;
+        }
     }
 
     if (control.consumeGconfRequest()) {
@@ -290,16 +292,20 @@ void loop() {
     {
         float jogMM = 0.0f;
         if (control.consumeJogRequest(jogMM)) {
-            // Jog is a raw calibration move — clears e-stop and error state so the
-            // state machine doesn't immediately call motor.stop() on the next tick.
-            g_eStopTriggered = false;
-            currentState = STATE_IDLE;
-            long delta = (long)(jogMM * stepsPerMM() * -HOME_DIRECTION);
-            long target = motor.getPosition() + delta;
-            motor.enable(true);
-            motor.moveTo(target);
-            Serial.print(F("[JOG] delta=")); Serial.print(delta);
-            Serial.print(F(" steps  target=")); Serial.println(target);
+            if (g_hardwareFault) {
+                DEBUG_PRINTLN(F("[ERROR] Hardware fault — fix wiring and reset before jogging."));
+            } else {
+                // Jog is a raw calibration move — clears e-stop and error state so the
+                // state machine doesn't immediately call motor.stop() on the next tick.
+                g_eStopTriggered = false;
+                currentState = STATE_IDLE;
+                long delta = (long)(jogMM * stepsPerMM() * -HOME_DIRECTION);
+                long target = motor.getPosition() + delta;
+                motor.enable(true);
+                motor.moveTo(target);
+                Serial.print(F("[JOG] delta=")); Serial.print(delta);
+                Serial.print(F(" steps  target=")); Serial.println(target);
+            }
         }
     }
 
@@ -313,15 +319,19 @@ void loop() {
     if (control.consumeAutotuneRequest() &&
         currentState != STATE_AUTOTUNING &&
         currentState != STATE_HOMING) {
-        if (autotuner) { delete autotuner; autotuner = nullptr; }
-        autotuner = new AutoTuner(&motor);
-        float speed = control.homeSpeed();
-        float tuneSpeed = (speed < 0) ? HOMING_SPEED_STEPS_PER_SEC : speed;
-        g_autotuneDone = false;
-        autotuner->begin(tuneSpeed);
-        relay.forceOff();
-        motor.enable(true);
-        currentState = STATE_AUTOTUNING;
+        if (g_hardwareFault) {
+            DEBUG_PRINTLN(F("[ERROR] Hardware fault — fix wiring and reset before autotuning."));
+        } else {
+            if (autotuner) { delete autotuner; autotuner = nullptr; }
+            autotuner = new AutoTuner(&motor);
+            float speed = control.homeSpeed();
+            float tuneSpeed = (speed < 0) ? HOMING_SPEED_STEPS_PER_SEC : speed;
+            g_autotuneDone = false;
+            autotuner->begin(tuneSpeed);
+            relay.forceOff();
+            motor.enable(true);
+            currentState = STATE_AUTOTUNING;
+        }
     }
 #endif
 #endif // CONTROL_SERIAL_DEBUG
@@ -541,12 +551,12 @@ void loop() {
                         DEBUG_PRINT(g_lastTuneSGTHRS);
                         DEBUG_PRINT(F("  speed="));
                         Serial.println(g_lastTuneSpeed, 0);
+                        DEBUG_PRINTLN(F("[AUTOTUNE] Done. Home to apply new settings."));
                     }
                     delete autotuner;
                     autotuner = nullptr;
                     currentStop = -1; // motor moved — require re-home
                     currentState = STATE_IDLE;
-                    DEBUG_PRINTLN(F("[AUTOTUNE] Done. Home to apply new settings."));
                 }
             }
 #endif
@@ -590,6 +600,7 @@ void loop() {
 // defaults; both SerialDebugControl and WiFiControl implement these.
 // =============================================================================
 void startHoming() {
+    feedback.resetHoming(); // clear _homed so updateHoming() actually runs
 #ifdef MOTOR_STEPPER_TMC2209
     int   sg    = control.stallThreshold();
     float speed = control.homeSpeed();

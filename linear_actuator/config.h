@@ -16,14 +16,18 @@
 // -----------------------------------------------------------------------------
 // FEEDBACK TYPE — select exactly one
 // -----------------------------------------------------------------------------
-#define FEEDBACK_SENSORLESS    // StallGuard sensorless endstops — no limit switches needed
-// #define FEEDBACK_LIMIT_DISTANCE   // 2 endstops + step count for stop positions
+// #define FEEDBACK_SENSORLESS    // StallGuard sensorless endstops (disabled — SG unreliable on Adafruit #6121)
+#define FEEDBACK_LIMIT_DISTANCE   // Home limit switch on left + step count for stop positions
 // #define FEEDBACK_LIMIT_DETENT     // 2 endstops + switch per detent position
 
 // Compile-time guard: sensorless homing requires TMC2209
 #if defined(FEEDBACK_SENSORLESS) && !defined(MOTOR_STEPPER_TMC2209)
   #error "FEEDBACK_SENSORLESS requires MOTOR_STEPPER_TMC2209"
 #endif
+
+// PIN_ENDSTOP_HOME wiring: NC switch between D10 and GND.
+// Pin reads HIGH (pullup) normally; LOW when carriage contacts and opens the switch.
+// No max endstop required — single-switch homing only.
 
 // -----------------------------------------------------------------------------
 // CONTROL INPUT — select exactly one
@@ -65,9 +69,9 @@
 
 // Derived motion values (for reference):
 //   Travel per revolution  = 15 × 4.145mm = 62.175mm
-//   Steps per mm (16× µs)  = (400 × 16) / 62.175 = ~102.94 steps/mm
-//   Steps per gate-to-gate = 82.9mm × 102.94 = ~8534 steps
-//   Endstop margin         = 1 tooth = 4.145mm = ~427 steps
+//   Steps per mm (16× µs)  = (200 × 16) / 62.175 = ~51.47 steps/mm
+//   Steps per gate-to-gate = 82.9mm × 51.47 = ~4270 steps (measured: 4270 ✓)
+//   Endstop to gate 1      = ~155 steps = 3.01mm (measured)
 
 // -----------------------------------------------------------------------------
 // GEOMETRY-BASED STOP POSITIONS (sensorless mode, no training required)
@@ -83,7 +87,13 @@
 // -----------------------------------------------------------------------------
 
 // Teeth of clearance between the physical hard endstop and gate 1 (and gate 7)
+// Used for HOMING_MAX_TRAVEL_MM calculation only — computeStopPositions() uses
+// ENDSTOP_MARGIN_STEPS (measured value) for the precise gate 1 position.
 #define ENDSTOP_MARGIN_TEETH    1
+
+// Measured distance from physical endstop to gate 1, in steps.
+// Physically measured: gate 1 at step -51 from home → margin = 51 + HOME_BACKOFF_STEPS = 101
+#define ENDSTOP_MARGIN_STEPS  101
 
 // Pinion teeth of travel between adjacent gates (1 full rev + 5 teeth = 20)
 #define STOP_SPACING_TEETH     20
@@ -106,13 +116,13 @@
 
 // Maximum travel during homing before position is forced to home regardless of stall detection.
 // Set to full rack length + margin so a missed stall doesn't grind indefinitely.
-#define HOMING_MAX_TRAVEL_MM  ((float)(NUM_STOPS) * (float)(STOP_SPACING_TEETH) * RACK_PITCH_MM \
+#define HOMING_MAX_TRAVEL_MM  ((float)(NUM_STOPS - 1) * (float)(STOP_SPACING_TEETH) * RACK_PITCH_MM \
                                + 2.0f * (float)(ENDSTOP_MARGIN_TEETH) * RACK_PITCH_MM + 25.0f)
 
 // After homing, back off this many steps before zeroing position.
 // Endstop margin = 1 tooth = ~427 steps; backoff just needs to clear the switch.
 // 50 steps ≈ 0.49mm — conservative, well within the 4.145mm margin.
-#define HOME_BACKOFF_STEPS  257  // ~5mm at 51.47 steps/mm — clears backlash
+#define HOME_BACKOFF_STEPS   50  // ~1mm at 51.47 steps/mm — clears backlash without overshooting gate 1
 
 // -----------------------------------------------------------------------------
 // TMC2209 PARAMETERS
@@ -210,10 +220,14 @@
 // reliably detects the endstop stall without false-stalling mid-travel.
 // -----------------------------------------------------------------------------
 
-// Maximum travel distance during each attempt (mm).
-// Autotune positions itself exactly this far from the endstop before starting,
-// so each attempt is a short run-to-endstop-and-back. 15mm keeps it snappy.
+// Retract distance: how far autotune backs away from the endstop before each attempt.
 #define AUTOTUNE_SEARCH_MM          15.0f
+
+// Extra approach distance past the retract point on each attempt (mm).
+// The motor drives AUTOTUNE_SEARCH_MM + AUTOTUNE_OVERSHOOT_MM toward the endstop,
+// so the approach always exceeds the retract — backlash cannot cause a short-stop.
+// Increase if the motor sometimes fails to contact the endstop.
+#define AUTOTUNE_OVERSHOOT_MM       10.0f
 
 // Stall settle time before checking for stall each attempt (ms).
 // Must be long enough for motor to reach full speed.
